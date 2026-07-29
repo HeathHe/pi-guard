@@ -1,0 +1,50 @@
+{
+  "name": "@heathehe/pi-guard",
+  "version": "0.1.0",
+  "description": "Session-scoped guard modes and OS-sandboxed Bash for Pi",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "sandbox",
+    "security"
+  ],
+  "files": [
+    "bin/",
+    "extensions/",
+    "src/",
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "bin": {
+    "pi-guard": "./bin/pi-guard.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/pi-guard.ts"
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "pack:check": "node --experimental-strip-types tests/pack-check.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.67",
+    "tree-sitter-bash": "0.25.1",
+    "web-tree-sitter": "0.26.11"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.81.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.82.1",
+    "@types/node": "^24.10.0",
+    "typescript": "^5.9.3"
+  }
+}
