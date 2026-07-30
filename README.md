@@ -41,6 +41,8 @@ CLI flag `--safe`、`--full-auto`、`--yolo` 互斥。extension 也注册同名 
 
 所有 list 必须是 non-empty string 数组。目录支持 `~/`，并在发布策略前通过 realpath/最近存在祖先方式 canonicalize；workspace、OS 临时目录和额外可写目录形成初始 canonical write roots。这份 roots 同时用于 sandbox `allowWrite`、Bash 明显 mutation/redirect 检查、built-in `write`/`edit` 和带 path 字段的未知工具。因此临时目录写入在这些入口中行为一致。
 
+canonical `writableDirectories` 若包含 filesystem root、home 目录或 home 的祖先，会被诊断为 dangerously broad：root session 启动和 `/guard status` 显示 warning，settings UI 保存前要求额外确认。手工 JSON 配置不会被静默改写或拒绝；hard deny 与敏感目录保护仍生效，但这些 root 会显著扩大 sandbox 写边界和 `full-auto` 自动放行范围。
+
 `safe` 和 `full-auto` 遇到初始 roots 外的可识别写入时不会直接扩大权限：root UI 会显示 requester、工具/Bash 摘要、canonical directory 和“仅当前 session”提示，并提供“允许该目录在本 session 使用”或“拒绝”。批准的 root 只保存在进程内存中；pi-guard 会先把它加入运行态 policy，再串行执行 sandbox `reset()` + `initialize()`，全部成功后才放行原操作。拒绝、无 UI 或重初始化失败都 fail-closed；相同 root 在同一 session 不重复询问，且不会写入 `pi-guard.json`。即使批准的目录是敏感目录的祖先，敏感目录自身仍保持不可读写。
 
 ## 模式与热切换
@@ -48,6 +50,31 @@ CLI flag `--safe`、`--full-auto`、`--yolo` 互斥。extension 也注册同名 
 - **safe**：普通 `bash` / `write` / `edit` 以及 workspace 外 `read` 要求交互确认；无 UI 时阻断。若 Bash AST 中**每一个** effective command 都在 `allowCommands` 中，则只跳过这次普通确认。hard deny、用户 deny、敏感读写和 canonical 写边界仍执行；只有“越出当前 write roots 的非敏感写入”可通过上述 session 审批扩展，Bash 仍在 OS sandbox 中运行。
 - **full-auto**：root 内普通操作免确认；`denyCommands`、hard deny、敏感读写和 canonical 写边界仍执行；可审批的越界写仍要求 root 用户确认，Bash 在 OS sandbox 中运行。`allowCommands` 在此模式无效。
 - **yolo**：关闭审批、pi-guard policy、hard deny 和 sandbox，使用本地 Bash 与 unrestricted tools。状态栏会持续显示醒目警告。
+
+### 统一决策优先级
+
+以下结果按表格从上到下匹配，先命中者生效：
+
+- **allow**：不显示 pi-guard 用户提示；guarded Bash 仍受 OS sandbox 和网络 allowlist 约束。
+- **confirm**：仅确认本次调用；取消、无交互 UI 或提示失败均拒绝。
+- **session-approve**：由 root 审批 canonical write root；批准后仅在当前 session 内复用，拒绝或协议失败均不扩权。
+- **deny**：直接拒绝且 fail closed；后续 allowlist、普通确认或 session 审批都不能覆盖。
+
+| 条件或入口 | `safe` | `full-auto` | `yolo` |
+|---|---|---|---|
+| parser、policy、sandbox 或 lifecycle 无法证明安全 | **deny** | **deny** | policy/sandbox 不运行 |
+| built-in hard deny（如 `sudo`、recursive forced `rm`） | **deny** | **deny** | allow |
+| 命中 `denyCommands` | **deny** | **deny** | allow |
+| 命中 `sensitiveDirectories` 的读写 | **deny** | **deny** | allow |
+| 可识别的非敏感写入越出当前 write roots | **session-approve** | **session-approve** | allow |
+| Bash 未触发敏感/越界写检查，且每个 effective command 都在 `allowCommands` | **allow** | **allow**（该字段不参与判断） | allow |
+| 其他未触发敏感/越界写检查的 Bash | **confirm** | **allow** | allow |
+| 非敏感 `read` 越出 workspace | **confirm** | **allow** | allow |
+| 非敏感 `read` 位于 workspace 内 | **allow** | **allow** | allow |
+| 非敏感 `write` / `edit` 位于 write roots 内 | **confirm** | **allow** | allow |
+| 其他工具的已识别 path 位于 write roots 内，或没有可识别 path | **allow** | **allow** | allow |
+
+这里的“不可覆盖”指 guarded mode 内的优先级：`allowCommands`、普通确认和 session approval 永远不能推翻 hard deny、`denyCommands`、敏感路径拒绝或 fail-closed 错误。显式切换到 `yolo` 会关闭整个 pi-guard 边界，而不是覆盖某一条拒绝规则。
 
 根 session 可使用：
 
@@ -59,6 +86,8 @@ CLI flag `--safe`、`--full-auto`、`--yolo` 互斥。extension 也注册同名 
 /guard full-auto
 /guard yolo
 ```
+
+`/guard status` 会列出当前 session 已批准的 write roots；无授权时显示 `none`。这些授权只存在于内存，session 结束后清空。若配置包含 dangerously broad `writableDirectories`，status 同时列出 warning 并使用 warning 级别通知。
 
 `Ctrl+Shift+Y` 快速进入/退出 YOLO；退出时回到内存中记住的最后一个 guarded mode（没有可用记录时回退到配置的 guarded default，再回退到 `full-auto`）。每次从 guarded mode 进入 YOLO 都必须经过交互确认；无 UI 或取消确认都是 no-op。
 

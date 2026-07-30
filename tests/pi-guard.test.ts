@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { access, mkdtemp, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import test from "node:test";
 // The production CLI intentionally stays plain ESM so it can run before a TS loader exists.
 // @ts-expect-error no declaration file is shipped for the executable module
@@ -23,7 +23,14 @@ import {
 import { createDefaultConfig, loadConfig, saveConfigAtomic, validateConfig, type GuardConfig } from "../src/config.ts";
 import { detectExternalGitMetadataRoot } from "../src/git-worktree.ts";
 import { resolveMode } from "../src/mode.ts";
-import { checkPathWithinRoots, checkWorkspacePath, isSensitivePath, prepareGuardPaths, resolveWorkspace } from "../src/paths.ts";
+import {
+  checkPathWithinRoots,
+  checkWorkspacePath,
+  diagnoseBroadWritableDirectories,
+  isSensitivePath,
+  prepareGuardPaths,
+  resolveWorkspace,
+} from "../src/paths.ts";
 import { decideBash, decideTool, type RuntimePolicy } from "../src/policy.ts";
 import { createDeniedBashOperations, sandboxConfig } from "../src/sandbox.ts";
 import { startGuardSession } from "../src/session.ts";
@@ -176,6 +183,18 @@ test("workspace and configured root canonicalization block traversal and symlink
   assert.equal((await checkPathWithinRoots(join(writable, "new.txt"), root, paths.allowedWriteRoots)).allowed, true);
   assert.equal((await checkPathWithinRoots(join(tmpdir(), "pi-guard-new.txt"), root, paths.allowedWriteRoots)).allowed, true);
   assert.equal((await checkPathWithinRoots(join(homedir(), `.pi-guard-outside-${process.pid}`), root, paths.allowedWriteRoots)).allowed, false);
+});
+
+test("broad writable-root diagnostics identify filesystem root and home without flagging descendants", () => {
+  const home = homedir();
+  const filesystemRoot = parse(home).root;
+  assert.deepEqual(
+    diagnoseBroadWritableDirectories([filesystemRoot, home, join(home, "scratch")], home),
+    [
+      { path: filesystemRoot, reason: "filesystem-root" },
+      { path: home, reason: "contains-home-directory" },
+    ],
+  );
 });
 
 test("sensitive read detects direct, configured, and symlink paths", async () => {
@@ -582,6 +601,21 @@ test("child extension refuses hot switches", async (t) => {
   assert.match(harness.notifications.at(-1)?.message ?? "", /Child sessions cannot/);
 });
 
+test("guard status reports the current session-approved write roots", async (t) => {
+  const directory = join(homedir(), `.pi-guard-approval-${process.pid}-status`);
+  const harness = await createExtensionHarness(); t.after(() => harness.close());
+
+  await harness.command("status");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /session-approved write roots: none/);
+
+  harness.selects.push("允许该目录在本 session 使用");
+  assert.equal((await harness.toolCall("write", { path: join(directory, "file") }))?.block, undefined);
+  await harness.command("status");
+  const status = harness.notifications.at(-1)?.message ?? "";
+  assert.match(status, /session-approved write roots:/);
+  assert.ok(status.includes(`- ${JSON.stringify(directory)}`));
+});
+
 test("root approves a canonical write directory once, reinitializes sandbox, and never persists the grant", async (t) => {
   const directory = join(homedir(), `.pi-guard-approval-${process.pid}-approve`);
   const sensitive = join(directory, "sensitive");
@@ -977,6 +1011,36 @@ test("session approval is cleared on shutdown", async () => {
   const result = await second.toolCall("write", { path: join(directory, "two") });
   assert.equal(result?.block, true, "a new session must prompt instead of inheriting the old grant");
   await second.close();
+});
+
+test("broad configured writable roots warn at startup and in guard status", async (t) => {
+  const harness = await createExtensionHarness({ config: config({ sensitiveDirectories: [], writableDirectories: [homedir()] }) });
+  t.after(() => harness.close());
+  const startupWarning = harness.notifications.find(({ message }) => message.includes("dangerously broad roots"));
+  assert.equal(startupWarning?.level, "warning");
+  assert.match(startupWarning?.message ?? "", /contains the entire home directory/);
+
+  await harness.command("status");
+  assert.equal(harness.notifications.at(-1)?.level, "warning");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /dangerously broad configured write roots/);
+});
+
+test("settings require explicit confirmation before saving a broad writable root", async (t) => {
+  const harness = await createExtensionHarness(); t.after(() => harness.close());
+  harness.selects.push("Edit writableDirectories");
+  harness.editors.push(homedir());
+  harness.confirms.push(false);
+  await harness.command("settings");
+  assert.equal(harness.saved.length, 0);
+  assert.equal(harness.counters.reset, 0);
+
+  harness.selects.push("Edit writableDirectories");
+  harness.editors.push(homedir());
+  harness.confirms.push(true);
+  await harness.command("settings");
+  assert.deepEqual(harness.saved[0]?.writableDirectories, [homedir()]);
+  assert.equal(harness.counters.reset, 1);
+  assert.equal(harness.counters.initialize, 2);
 });
 
 test("settings refuse non-UI use and editor cancellation changes nothing", async (t) => {

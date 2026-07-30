@@ -13,7 +13,14 @@ import { detectExternalGitMetadataRoot } from "../src/git-worktree.ts";
 import { resolveMode, type GuardMode } from "../src/mode.ts";
 import { decideBash, decideTool, type PolicyDecision, type RuntimePolicy } from "../src/policy.ts";
 import { isSubagentChild, startGuardSession, type GuardSession } from "../src/session.ts";
-import { canonicalizePath, prepareGuardPaths, resolveWorkspace, isWithin, type GuardPaths } from "../src/paths.ts";
+import {
+  canonicalizePath,
+  diagnoseBroadWritableDirectories,
+  isWithin,
+  prepareGuardPaths,
+  resolveWorkspace,
+  type GuardPaths,
+} from "../src/paths.ts";
 import {
   createDeniedBashOperations,
   createSandboxedBashOperations,
@@ -86,6 +93,20 @@ async function approveOrdinary(decision: PolicyDecision, ctx: ExtensionContext):
 
 function arraysEqual(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function describeBroadWritableDirectories(paths: GuardPaths): string[] {
+  return diagnoseBroadWritableDirectories(paths.writableDirectories).map(({ path, reason }) =>
+    `- ${JSON.stringify(path)} (${reason === "filesystem-root" ? "filesystem root" : "contains the entire home directory"})`,
+  );
+}
+
+function broadWritableDirectoryWarning(paths: GuardPaths): string {
+  return [
+    "⚠ pi-guard configuration warning: writableDirectories contains dangerously broad roots:",
+    ...describeBroadWritableDirectories(paths),
+    "These roots greatly expand the sandbox write boundary and full-auto auto-approval scope. Hard-deny and sensitive-directory rules still apply.",
+  ].join("\n");
 }
 
 function extendGuardPaths(paths: GuardPaths, roots: Iterable<string>): GuardPaths {
@@ -362,7 +383,11 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       }
     }
 
-    async function applyCandidate(candidateValue: unknown, ctx: ExtensionContext): Promise<boolean> {
+    async function applyCandidate(
+      candidateValue: unknown,
+      ctx: ExtensionContext,
+      confirmBroadWritableDirectories = false,
+    ): Promise<boolean> {
       let candidate: GuardConfig;
       let candidatePaths: GuardPaths;
       try {
@@ -371,6 +396,19 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       } catch (error) {
         ctx.ui.notify(`Invalid pi-guard settings: ${error instanceof Error ? error.message : String(error)}`, "error");
         return false;
+      }
+
+      const broadWritableDirectories = describeBroadWritableDirectories(candidatePaths);
+      if (confirmBroadWritableDirectories && broadWritableDirectories.length > 0) {
+        const confirmed = await ctx.ui.confirm(
+          "Save dangerously broad writableDirectories?",
+          [
+            "These roots greatly expand the sandbox write boundary and full-auto auto-approval scope:",
+            ...broadWritableDirectories,
+            "Hard-deny and sensitive-directory rules still apply.",
+          ].join("\n"),
+        );
+        if (!confirmed) return false;
       }
 
       const filesystemChanged = !state.paths
@@ -450,7 +488,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         );
         if (!confirmed) return;
       }
-      await applyCandidate(candidate, ctx);
+      await applyCandidate(candidate, ctx, field === "writableDirectories");
     }
 
     pi.registerTool({
@@ -502,6 +540,10 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
               decide: (request) => authorizeForwardedRequest(request, ctx),
             });
             await state.approvalServer.start();
+          }
+          const broadWritableDirectories = describeBroadWritableDirectories(state.paths);
+          if (!state.session.child && ctx.hasUI && broadWritableDirectories.length > 0) {
+            ctx.ui.notify(broadWritableDirectoryWarning(state.paths), "warning");
           }
           if (state.mode === "yolo") {
             ctx.ui.notify("⚠ PI-GUARD YOLO: approvals, policy, and sandbox are disabled for this root process tree", "warning");
@@ -575,17 +617,26 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         }
         const lineage = state.session?.lineage ?? {};
         const sandbox = !state.ready ? `failed closed (${state.error ?? "not ready"})` : state.mode === "yolo" ? "disabled" : "enabled for bash/user_bash";
+        const approvedWriteRoots = [...state.approvedWriteRoots].sort();
+        const approvedWriteRootsStatus = approvedWriteRoots.length
+          ? `session-approved write roots:\n${approvedWriteRoots.map((root) => `- ${JSON.stringify(root)}`).join("\n")}`
+          : "session-approved write roots: none";
+        const broadWritableDirectories = state.paths ? describeBroadWritableDirectories(state.paths) : [];
         const lines = [
           `pi-guard mode: ${state.mode}${state.ready ? "" : " (not ready)"}`,
           `session id: ${state.session?.sessionId ?? "unavailable"}`,
           `workspace: ${state.workspace}`,
           `sandbox: ${sandbox}`,
+          approvedWriteRootsStatus,
           `lineage: ${Object.keys(lineage).length ? Object.entries(lineage).map(([key, value]) => `${key}=${value}`).join(", ") : "root"}`,
         ];
+        if (broadWritableDirectories.length > 0) {
+          lines.push(`dangerously broad configured write roots:\n${broadWritableDirectories.join("\n")}`);
+        }
         if (action === "explain") {
           lines.push("safe confirms ordinary operations unless every effective Bash command is allowlisted; full-auto auto-approves inside policy; yolo disables every pi-guard control. Root mode changes are runtime-only.");
         }
-        ctx.ui.notify(lines.join("\n"), state.mode === "yolo" ? "warning" : "info");
+        ctx.ui.notify(lines.join("\n"), state.mode === "yolo" || broadWritableDirectories.length > 0 ? "warning" : "info");
       },
     });
 

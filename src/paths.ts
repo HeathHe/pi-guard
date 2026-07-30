@@ -40,6 +40,24 @@ export interface GuardPaths {
   allowedWriteRoots: string[];
 }
 
+export interface BroadWritableDirectoryDiagnostic {
+  path: string;
+  reason: "filesystem-root" | "contains-home-directory";
+}
+
+/** Diagnose canonical configured roots that make most or all user files writable. */
+export function diagnoseBroadWritableDirectories(
+  writableDirectories: string[],
+  home = homedir(),
+): BroadWritableDirectoryDiagnostic[] {
+  const canonicalHome = resolve(home);
+  return writableDirectories.flatMap<BroadWritableDirectoryDiagnostic>((path) => {
+    if (dirname(path) === path) return [{ path, reason: "filesystem-root" as const }];
+    if (isWithin(canonicalHome, path)) return [{ path, reason: "contains-home-directory" as const }];
+    return [];
+  });
+}
+
 function unique(paths: string[]): string[] { return [...new Set(paths)]; }
 
 /** Prepare every policy and sandbox root through the same canonicalization path. */
