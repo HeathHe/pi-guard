@@ -109,6 +109,10 @@ function broadWritableDirectoryWarning(paths: GuardPaths): string {
   ].join("\n");
 }
 
+function emptySensitiveDirectoriesWarning(): string {
+  return "⚠ pi-guard configuration warning: sensitiveDirectories is empty. This removes the default read denials for ~/.ssh, ~/.aws, and ~/.gnupg; the sandbox write allowlist still applies but these directories are no longer marked sensitive.";
+}
+
 function extendGuardPaths(paths: GuardPaths, roots: Iterable<string>): GuardPaths {
   return { ...paths, allowedWriteRoots: [...new Set([...paths.allowedWriteRoots, ...roots])] };
 }
@@ -545,6 +549,9 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
           if (!state.session.child && ctx.hasUI && broadWritableDirectories.length > 0) {
             ctx.ui.notify(broadWritableDirectoryWarning(state.paths), "warning");
           }
+          if (!state.session.child && ctx.hasUI && state.paths.sensitiveDirectories.length === 0) {
+            ctx.ui.notify(emptySensitiveDirectoriesWarning(), "warning");
+          }
           if (state.mode === "yolo") {
             ctx.ui.notify("⚠ PI-GUARD YOLO: approvals, policy, and sandbox are disabled for this root process tree", "warning");
           }
@@ -633,10 +640,14 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         if (broadWritableDirectories.length > 0) {
           lines.push(`dangerously broad configured write roots:\n${broadWritableDirectories.join("\n")}`);
         }
+        const emptySensitiveDirectories = state.paths ? state.paths.sensitiveDirectories.length === 0 : false;
+        if (emptySensitiveDirectories) {
+          lines.push("⚠ sensitiveDirectories is empty: default read denials for ~/.ssh, ~/.aws, ~/.gnupg are removed");
+        }
         if (action === "explain") {
           lines.push("safe confirms ordinary operations unless every effective Bash command is allowlisted; full-auto auto-approves inside policy; yolo disables every pi-guard control. Root mode changes are runtime-only.");
         }
-        ctx.ui.notify(lines.join("\n"), state.mode === "yolo" || broadWritableDirectories.length > 0 ? "warning" : "info");
+        ctx.ui.notify(lines.join("\n"), state.mode === "yolo" || broadWritableDirectories.length > 0 || emptySensitiveDirectories ? "warning" : "info");
       },
     });
 

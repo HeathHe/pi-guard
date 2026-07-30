@@ -1049,6 +1049,18 @@ test("broad configured writable roots warn at startup and in guard status", asyn
   assert.match(harness.notifications.at(-1)?.message ?? "", /dangerously broad configured write roots/);
 });
 
+test("empty sensitiveDirectories warns at startup and in guard status", async (t) => {
+  const harness = await createExtensionHarness({ config: config({ sensitiveDirectories: [] }) });
+  t.after(() => harness.close());
+  const startupWarning = harness.notifications.find(({ message }) => message.includes("sensitiveDirectories is empty"));
+  assert.equal(startupWarning?.level, "warning");
+  assert.match(startupWarning?.message ?? "", /~\/.ssh/);
+
+  await harness.command("status");
+  assert.equal(harness.notifications.at(-1)?.level, "warning");
+  assert.match(harness.notifications.at(-1)?.message ?? "", /sensitiveDirectories is empty/);
+});
+
 test("settings require explicit confirmation before saving a broad writable root", async (t) => {
   const harness = await createExtensionHarness(); t.after(() => harness.close());
   harness.selects.push("Edit writableDirectories");
