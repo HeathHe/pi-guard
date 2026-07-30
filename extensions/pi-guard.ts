@@ -96,7 +96,7 @@ function arraysEqual(left: string[], right: string[]): boolean {
 }
 
 function describeBroadWritableDirectories(paths: GuardPaths): string[] {
-  return diagnoseBroadWritableDirectories(paths.writableDirectories).map(({ path, reason }) =>
+  return diagnoseBroadWritableDirectories(paths.writableDirectories, paths.homeDirectory).map(({ path, reason }) =>
     `- ${JSON.stringify(path)} (${reason === "filesystem-root" ? "filesystem root" : "contains the entire home directory"})`,
   );
 }

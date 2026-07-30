@@ -34,6 +34,7 @@ export function isWithin(candidate: string, boundary: string): boolean {
 
 export interface GuardPaths {
   workspace: string;
+  homeDirectory: string;
   tempDirectory: string;
   sensitiveDirectories: string[];
   writableDirectories: string[];
@@ -48,9 +49,8 @@ export interface BroadWritableDirectoryDiagnostic {
 /** Diagnose canonical configured roots that make most or all user files writable. */
 export function diagnoseBroadWritableDirectories(
   writableDirectories: string[],
-  home = homedir(),
+  canonicalHome: string,
 ): BroadWritableDirectoryDiagnostic[] {
-  const canonicalHome = resolve(home);
   return writableDirectories.flatMap<BroadWritableDirectoryDiagnostic>((path) => {
     if (dirname(path) === path) return [{ path, reason: "filesystem-root" as const }];
     if (isWithin(canonicalHome, path)) return [{ path, reason: "contains-home-directory" as const }];
@@ -69,12 +69,14 @@ export async function prepareGuardPaths(
   temporaryDirectory = tmpdir(),
 ): Promise<GuardPaths> {
   const canonicalWorkspace = await canonicalizePath(workspace, workspace, home);
+  const canonicalHome = await canonicalizePath(home, canonicalWorkspace, home);
   const canonicalTemp = await canonicalizePath(temporaryDirectory, canonicalWorkspace, home);
   const sensitive = await Promise.all(configuredSensitiveDirectories.map((path) => canonicalizePath(path, canonicalWorkspace, home)));
   const writable = await Promise.all(configuredWritableDirectories.map((path) => canonicalizePath(path, canonicalWorkspace, home)));
   const writableDirectories = unique(writable);
   return {
     workspace: canonicalWorkspace,
+    homeDirectory: canonicalHome,
     tempDirectory: canonicalTemp,
     sensitiveDirectories: unique(sensitive),
     writableDirectories,

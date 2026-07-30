@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { access, mkdtemp, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { homedir, tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { dirname, join, parse } from "node:path";
 import test from "node:test";
 // The production CLI intentionally stays plain ESM so it can run before a TS loader exists.
 // @ts-expect-error no declaration file is shipped for the executable module
@@ -185,14 +185,38 @@ test("workspace and configured root canonicalization block traversal and symlink
   assert.equal((await checkPathWithinRoots(join(homedir(), `.pi-guard-outside-${process.pid}`), root, paths.allowedWriteRoots)).allowed, false);
 });
 
-test("broad writable-root diagnostics identify filesystem root and home without flagging descendants", () => {
-  const home = homedir();
+test("broad writable-root diagnostics identify filesystem root, home ancestors, and home without flagging descendants", () => {
+  const home = join(tmpdir(), "pi-guard-diagnostic-home", "alice");
   const filesystemRoot = parse(home).root;
+  const homeParent = dirname(home);
   assert.deepEqual(
-    diagnoseBroadWritableDirectories([filesystemRoot, home, join(home, "scratch")], home),
+    diagnoseBroadWritableDirectories([filesystemRoot, homeParent, home, join(home, "scratch")], home),
     [
       { path: filesystemRoot, reason: "filesystem-root" },
+      { path: homeParent, reason: "contains-home-directory" },
       { path: home, reason: "contains-home-directory" },
+    ],
+  );
+});
+
+test("broad writable-root diagnostics compare canonical roots with a canonical symlinked home", async () => {
+  const root = await resolveWorkspace(await fixture());
+  const homeParent = join(root, "real-homes");
+  const canonicalHome = join(homeParent, "alice");
+  const aliases = join(root, "aliases");
+  const linkedHome = join(aliases, "alice");
+  await mkdir(canonicalHome, { recursive: true });
+  await mkdir(aliases);
+  await symlink(canonicalHome, linkedHome);
+
+  const workspace = await fixture();
+  const paths = await prepareGuardPaths(workspace, [], [homeParent, linkedHome], linkedHome);
+  assert.equal(paths.homeDirectory, canonicalHome);
+  assert.deepEqual(
+    diagnoseBroadWritableDirectories(paths.writableDirectories, paths.homeDirectory),
+    [
+      { path: homeParent, reason: "contains-home-directory" },
+      { path: canonicalHome, reason: "contains-home-directory" },
     ],
   );
 });
