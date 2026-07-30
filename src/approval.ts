@@ -2,7 +2,7 @@ import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, ver
 import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 const DEFAULT_POLL_MS = 50;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -44,35 +44,41 @@ export function createApprovalSigningIdentity(): ApprovalSigningIdentity {
   return { privateKey, publicKey: encodeApprovalPublicKey(publicKey) };
 }
 
+export type ApprovalScope = "once" | "session";
+
 export interface WriteRootApprovalRequest {
   requester: "root" | "child";
   requesterId: string;
+  toolName: string;
   summary: string;
+  canonicalPaths: string[];
   canonicalRoots: string[];
 }
 
-export interface WriteRootApprovalResult {
-  approved: boolean;
-  reason: string;
-}
+export type WriteRootApprovalResult =
+  | { approved: true; scope: ApprovalScope; reason: string }
+  | { approved: false; reason: string };
 
 interface ForwardedRequestFile {
-  version: 2;
+  version: 3;
   id: string;
   sessionId: string;
   requester: "child";
   requesterId: string;
+  toolName: string;
   summary: string;
+  canonicalPaths: string[];
   canonicalRoots: string[];
   createdAt: number;
 }
 
 interface ForwardedResponseFile {
-  version: 2;
+  version: 3;
   id: string;
   sessionId: string;
   requestHash: string;
   approved: boolean;
+  scope?: ApprovalScope;
   reason: string;
   respondedAt: number;
   signature: string;
@@ -87,7 +93,9 @@ function requestDigest(request: ForwardedRequestFile): string {
     request.sessionId,
     request.requester,
     request.requesterId,
+    request.toolName,
     request.summary,
+    request.canonicalPaths,
     request.canonicalRoots,
     request.createdAt,
   ])).digest("hex");
@@ -100,6 +108,7 @@ function responseSigningPayload(response: UnsignedForwardedResponse): Buffer {
     response.sessionId,
     response.requestHash,
     response.approved,
+    response.scope ?? null,
     response.reason,
     response.respondedAt,
   ]), "utf8");
@@ -127,20 +136,28 @@ function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9-]{8,128}$/.test(value);
 }
 
-function isCanonicalRoots(value: unknown): value is string[] {
+function isBoundedString(value: unknown, maximum: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= maximum;
+}
+
+function isCanonicalPaths(value: unknown, maximumItems: number): value is string[] {
   return Array.isArray(value)
     && value.length > 0
-    && value.length <= 32
-    && value.every((root) => typeof root === "string" && root.length > 0 && root.length <= 4096 && isAbsolute(root));
+    && value.length <= maximumItems
+    && value.every((path) => typeof path === "string" && path.length > 0 && path.length <= 4096 && isAbsolute(path));
+}
+
+function isApprovalScope(value: unknown): value is ApprovalScope {
+  return value === "once" || value === "session";
 }
 
 function parseRequest(value: unknown): ForwardedRequestFile | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const item = value as Partial<ForwardedRequestFile>;
   if (item.version !== PROTOCOL_VERSION || !isSafeId(item.id) || typeof item.sessionId !== "string" || item.requester !== "child") return undefined;
-  if (typeof item.requesterId !== "string" || item.requesterId.length === 0 || item.requesterId.length > 256) return undefined;
-  if (typeof item.summary !== "string" || item.summary.length === 0 || item.summary.length > 4096) return undefined;
-  if (!isCanonicalRoots(item.canonicalRoots) || typeof item.createdAt !== "number" || !Number.isFinite(item.createdAt)) return undefined;
+  if (!isBoundedString(item.requesterId, 256) || !isBoundedString(item.toolName, 256) || !isBoundedString(item.summary, 4096)) return undefined;
+  if (!isCanonicalPaths(item.canonicalPaths, 64) || !isCanonicalPaths(item.canonicalRoots, 32)) return undefined;
+  if (typeof item.createdAt !== "number" || !Number.isFinite(item.createdAt)) return undefined;
   return item as ForwardedRequestFile;
 }
 
@@ -149,7 +166,8 @@ function parseResponse(value: unknown, id: string, sessionId: string): Forwarded
   const item = value as Partial<ForwardedResponseFile>;
   if (item.version !== PROTOCOL_VERSION || item.id !== id || item.sessionId !== sessionId || typeof item.approved !== "boolean") return undefined;
   if (typeof item.requestHash !== "string" || !/^[a-f0-9]{64}$/.test(item.requestHash)) return undefined;
-  if (typeof item.reason !== "string" || item.reason.length === 0 || item.reason.length > 4096) return undefined;
+  if (item.approved ? !isApprovalScope(item.scope) : item.scope !== undefined) return undefined;
+  if (!isBoundedString(item.reason, 4096)) return undefined;
   if (typeof item.respondedAt !== "number" || !Number.isFinite(item.respondedAt)) return undefined;
   if (typeof item.signature !== "string" || decodeBase64(item.signature)?.length !== 64) return undefined;
   return item as ForwardedResponseFile;
@@ -193,7 +211,11 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
   const location = approvalForwardingPaths(options.tempDirectory, options.sessionId);
   const id = (options.idFactory ?? randomUUID)();
   if (!isSafeId(id)) return { approved: false, reason: "pi-guard approval protocol generated an invalid request ID" };
-  if (!isCanonicalRoots(options.canonicalRoots)) return { approved: false, reason: "pi-guard approval protocol rejected invalid canonical roots" };
+  if (!isBoundedString(options.requesterId, 256) || !isBoundedString(options.toolName, 256)
+    || !isBoundedString(options.summary, 4096) || !isCanonicalPaths(options.canonicalPaths, 64)
+    || !isCanonicalPaths(options.canonicalRoots, 32)) {
+    return { approved: false, reason: "pi-guard approval protocol rejected invalid request details" };
+  }
 
   const requestPath = join(location.requests, `${id}.json`);
   const responsePath = join(location.responses, `${id}.json`);
@@ -215,7 +237,9 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
     sessionId: options.sessionId,
     requester: "child",
     requesterId: options.requesterId,
-    summary: options.summary.slice(0, 4096),
+    toolName: options.toolName,
+    summary: options.summary,
+    canonicalPaths: [...options.canonicalPaths],
     canonicalRoots: [...options.canonicalRoots],
     createdAt: Date.now(),
   };
@@ -240,7 +264,9 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
         if (!signature || !verify(null, responseSigningPayload(response), publicKey, signature)) {
           return { approved: false, reason: "unauthenticated root approval response" };
         }
-        return { approved: response.approved, reason: response.reason };
+        return response.approved
+          ? { approved: true, scope: response.scope!, reason: response.reason }
+          : { approved: false, reason: response.reason };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
           return { approved: false, reason: `could not read root approval response: ${error instanceof Error ? error.message : String(error)}` };
@@ -300,7 +326,9 @@ export function createWriteRootApprovalServer(options: ApprovalServerOptions): A
           decision = await options.decide({
             requester: "child",
             requesterId: request.requesterId,
+            toolName: request.toolName,
             summary: request.summary,
+            canonicalPaths: request.canonicalPaths,
             canonicalRoots: request.canonicalRoots,
           });
         } catch (error) {
@@ -313,6 +341,7 @@ export function createWriteRootApprovalServer(options: ApprovalServerOptions): A
           sessionId: options.sessionId,
           requestHash: requestDigest(request),
           approved: decision.approved,
+          ...(decision.approved ? { scope: decision.scope } : {}),
           reason: decision.reason || (decision.approved ? "approved by root user" : "denied by root user"),
           respondedAt: Date.now(),
         };

@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import { createBashTool, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   createWriteRootApprovalServer,
@@ -11,7 +12,7 @@ import {
 import { createDefaultConfig, loadConfig, saveConfigAtomic, validateConfig, type GuardConfig } from "../src/config.ts";
 import { detectExternalGitMetadataRoot } from "../src/git-worktree.ts";
 import { resolveMode, type GuardMode } from "../src/mode.ts";
-import { decideBash, decideTool, type PolicyDecision, type RuntimePolicy } from "../src/policy.ts";
+import { decideBash, decideTool, type ExactApproval, type PolicyDecision, type RuntimePolicy } from "../src/policy.ts";
 import { isSubagentChild, startGuardSession, type GuardSession } from "../src/session.ts";
 import {
   canonicalizePath,
@@ -37,7 +38,9 @@ interface State {
   config: GuardConfig;
   paths?: GuardPaths;
   externalGitMetadataRoot?: string;
-  approvedWriteRoots: Set<string>;
+  sessionExactGrants: Map<string, Map<string, string[]>>;
+  sessionWriteRootGrants: Map<string, Set<string>>;
+  pendingBashWriteRoots: Map<string, string[]>;
   approvalServer?: ApprovalServer;
   session?: GuardSession;
   ready: boolean;
@@ -49,7 +52,9 @@ const initialState = (): State => ({
   lastGuardedMode: "full-auto",
   workspace: process.cwd(),
   config: createDefaultConfig(),
-  approvedWriteRoots: new Set(),
+  sessionExactGrants: new Map(),
+  sessionWriteRootGrants: new Map(),
+  pendingBashWriteRoots: new Map(),
   ready: false,
 });
 
@@ -65,7 +70,7 @@ interface GuardDependencies {
   initializeSandbox(paths: GuardPaths, allowDomains: string[]): Promise<void>;
   updateSandboxNetwork(paths: GuardPaths, allowDomains: string[]): Promise<void>;
   resetSandbox(): Promise<void>;
-  createSandboxedBashOperations(): BashOperations;
+  createSandboxedBashOperations(paths?: GuardPaths | (() => GuardPaths), extraWriteRoots?: readonly string[]): BashOperations;
   createDeniedBashOperations(reason: string): BashOperations;
 }
 
@@ -85,10 +90,8 @@ const defaultDependencies: GuardDependencies = {
   createDeniedBashOperations,
 };
 
-async function approveOrdinary(decision: PolicyDecision, ctx: ExtensionContext): Promise<boolean> {
-  if (decision.action === "allow") return true;
-  if (decision.action !== "confirm" || !ctx.hasUI) return false;
-  return ctx.ui.confirm("pi-guard safe mode", decision.reason);
+function truncateForUi(value: string, limit = 4096): string {
+  return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 20))}… [${value.length} chars]`;
 }
 
 function arraysEqual(left: string[], right: string[]): boolean {
@@ -113,8 +116,26 @@ function emptySensitiveDirectoriesWarning(): string {
   return "⚠ pi-guard configuration warning: sensitiveDirectories is empty. This removes the default read denials for ~/.ssh, ~/.aws, and ~/.gnupg; the sandbox write allowlist still applies but these directories are no longer marked sensitive.";
 }
 
-function extendGuardPaths(paths: GuardPaths, roots: Iterable<string>): GuardPaths {
-  return { ...paths, allowedWriteRoots: [...new Set([...paths.allowedWriteRoots, ...roots])] };
+function authorizationRootPattern(root: string): string {
+  return `${root}${root.endsWith(sep) ? "" : sep}**`;
+}
+
+function rootsCoveredBySessionGrant(state: State, toolName: string, roots: readonly string[]): boolean {
+  const grants = state.sessionWriteRootGrants.get(toolName);
+  return grants !== undefined && roots.every((candidate) => [...grants].some((grant) => isWithin(candidate, grant)));
+}
+
+function exactGrantFor(state: State, approval: ExactApproval): string[] | undefined {
+  return state.sessionExactGrants.get(approval.toolName)?.get(approval.grantKey);
+}
+
+function rememberExactGrant(state: State, approval: ExactApproval): void {
+  let grants = state.sessionExactGrants.get(approval.toolName);
+  if (!grants) {
+    grants = new Map();
+    state.sessionExactGrants.set(approval.toolName, grants);
+  }
+  grants.set(approval.grantKey, [...approval.authorizationTargets]);
 }
 
 function runtimePolicy(state: State): RuntimePolicy {
@@ -186,40 +207,124 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       setStatus(ctx);
     }
 
-    async function validateApprovalRoots(roots: string[]): Promise<string[]> {
+    async function validateApprovalRequest(request: Pick<WriteRootApprovalRequest, "toolName" | "canonicalPaths" | "canonicalRoots">): Promise<{ paths: string[]; roots: string[] }> {
       if (!state.paths) throw new Error("approval paths are not initialized");
-      if (roots.length === 0) throw new Error("approval request contains no canonical roots");
-      const canonical = await Promise.all(roots.map((root) => canonicalizePath(root, state.workspace)));
-      for (let index = 0; index < roots.length; index += 1) {
-        if (canonical[index] !== roots[index]) throw new Error(`approval path changed during review: ${roots[index]} -> ${canonical[index]}`);
-        const sensitiveRoot = state.paths.sensitiveDirectories.find((sensitive) => isWithin(canonical[index], sensitive));
-        if (sensitiveRoot) throw new Error(`approval root is within sensitive directory ${sensitiveRoot}: ${canonical[index]}`);
+      if (!request.toolName || request.toolName.length > 256) throw new Error("approval request contains an invalid tool name");
+      if (request.canonicalPaths.length === 0) throw new Error("approval request contains no canonical paths");
+      if (request.canonicalRoots.length === 0) throw new Error("approval request contains no canonical roots");
+      if (request.canonicalPaths.length > 16 || request.canonicalRoots.length > 16) {
+        throw new Error("approval request exceeds the 16-item disclosure limit");
       }
-      return [...new Set(canonical)];
+      const [canonicalPaths, canonicalRoots] = await Promise.all([
+        Promise.all(request.canonicalPaths.map((path) => canonicalizePath(path, state.workspace))),
+        Promise.all(request.canonicalRoots.map((root) => canonicalizePath(root, state.workspace))),
+      ]);
+      for (let index = 0; index < request.canonicalPaths.length; index += 1) {
+        if (canonicalPaths[index] !== request.canonicalPaths[index]) {
+          throw new Error(`approval path changed during review: ${request.canonicalPaths[index]} -> ${canonicalPaths[index]}`);
+        }
+        const sensitiveRoot = state.paths.sensitiveDirectories.find((sensitive) => isWithin(canonicalPaths[index], sensitive));
+        if (sensitiveRoot) throw new Error(`approval path is within sensitive directory ${sensitiveRoot}: ${canonicalPaths[index]}`);
+      }
+      for (let index = 0; index < request.canonicalRoots.length; index += 1) {
+        if (canonicalRoots[index] !== request.canonicalRoots[index]) {
+          throw new Error(`approval root changed during review: ${request.canonicalRoots[index]} -> ${canonicalRoots[index]}`);
+        }
+        const sensitiveRoot = state.paths.sensitiveDirectories.find((sensitive) => isWithin(canonicalRoots[index], sensitive));
+        if (sensitiveRoot) throw new Error(`approval root is within sensitive directory ${sensitiveRoot}: ${canonicalRoots[index]}`);
+      }
+      const paths = [...new Set(canonicalPaths)];
+      const roots = [...new Set(canonicalRoots)];
+      for (const path of paths) {
+        if (!roots.some((root) => isWithin(path, root))) throw new Error(`canonical path is not covered by an authorization root: ${path}`);
+      }
+      return { paths, roots };
+    }
+
+    async function validateExactApproval(approval: ExactApproval): Promise<void> {
+      if (!state.paths) throw new Error("approval paths are not initialized");
+      if (approval.canonicalPaths.length > 16) throw new Error("tool approval exceeds the 16-path validation limit");
+      for (const path of approval.canonicalPaths) {
+        const canonical = await canonicalizePath(path, state.workspace);
+        if (canonical !== path) throw new Error(`approval path changed during review: ${path} -> ${canonical}`);
+        const sensitiveRoot = state.paths.sensitiveDirectories.find((sensitive) => isWithin(canonical, sensitive));
+        if (sensitiveRoot) throw new Error(`approval path is within sensitive directory ${sensitiveRoot}: ${canonical}`);
+        if ((approval.toolName === "write" || approval.toolName === "edit")
+          && !state.paths.allowedWriteRoots.some((root) => isWithin(canonical, root))) {
+          throw new Error(`approval path is no longer within an allowed write root: ${canonical}`);
+        }
+      }
+    }
+
+    async function promptExactApproval(approval: ExactApproval, reason: string, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
+      if (!ctx.hasUI) return { approved: false, reason: "tool approval requires an interactive UI" };
+      if (!approval.toolName || !approval.grantKey || approval.authorizationTargets.length === 0) {
+        return { approved: false, reason: "tool approval metadata is incomplete" };
+      }
+      if (approval.authorizationTargets.length > 16) {
+        return { approved: false, reason: "tool approval exceeds the 16-target disclosure limit" };
+      }
+      const requester = state.session?.child ? `child (${state.session.requesterId})` : "root";
+      const summary = truncateForUi(approval.summary);
+      const targets = approval.authorizationTargets.map((target) => truncateForUi(target, 2048));
+      const targetBlock = targets.map((target) => `- ${target}`).join("\n");
+      const message = [
+        `Requester: ${requester}`,
+        `Tool: ${approval.toolName}`,
+        `Operation summary: ${summary}`,
+        `Policy reason: ${truncateForUi(reason, 2048)}`,
+        "Authorization target(s):",
+        targetBlock,
+        "单次授权仅用于当前调用；整个会话授权仅复用同一工具的上述 exact target，不会放开该工具的其他操作。",
+      ].join("\n");
+      const optionTargets = truncateForUi(targetBlock, 2048);
+      const onceOption = `单次授权：仅允许当前调用由工具 ${approval.toolName} 操作\n${optionTargets}`;
+      const sessionOption = `整个会话授权：本会话仅允许工具 ${approval.toolName} 重复相同 exact target\n${optionTargets}`;
+      const denyOption = "拒绝";
+      try {
+        const selected = await ctx.ui.select(
+          `pi-guard 工具授权 (${requester})\n${message}`,
+          [onceOption, sessionOption, denyOption],
+        );
+        if (selected === onceOption) return { approved: true, scope: "once", reason: "approved once for the current tool call by root user" };
+        if (selected === sessionOption) return { approved: true, scope: "session", reason: `approved exact target for this session for tool ${approval.toolName}` };
+        return { approved: false, reason: selected === denyOption ? "root user denied tool approval" : "tool approval was cancelled and denied" };
+      } catch (error) {
+        return { approved: false, reason: `tool approval failed closed: ${error instanceof Error ? error.message : String(error)}` };
+      }
     }
 
     async function promptWriteRootApproval(request: WriteRootApprovalRequest, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
       if (!ctx.hasUI) return { approved: false, reason: "write-root approval requires an interactive root UI" };
-      let roots: string[];
+      let details: { paths: string[]; roots: string[] };
       try {
-        roots = await validateApprovalRoots(request.canonicalRoots);
+        details = await validateApprovalRequest(request);
       } catch (error) {
         return { approved: false, reason: `write-root approval failed canonical validation: ${error instanceof Error ? error.message : String(error)}` };
       }
       const requester = request.requester === "root" ? "root" : `child (${request.requesterId})`;
+      const rootPatterns = details.roots.map(authorizationRootPattern);
       const message = [
         `Requester: ${requester}`,
-        `Operation: ${request.summary}`,
-        "Canonical path(s):",
-        ...roots.map((root) => `- ${root}`),
-        "Authorization is in-memory and applies only to this pi-guard session.",
+        `Tool: ${request.toolName}`,
+        `Operation summary: ${truncateForUi(request.summary)}`,
+        "Detected canonical path(s):",
+        ...details.paths.map((path) => `- ${path}`),
+        "Authorization root pattern(s):",
+        ...rootPatterns.map((pattern) => `- ${pattern}`),
+        "单次授权仅用于当前调用；整个会话授权按工具名和上述 root pattern 缓存在内存中。",
       ].join("\n");
-      const allowOption = "允许该目录在本 session 使用";
+      const patterns = rootPatterns.map((pattern) => `- ${pattern}`).join("\n");
+      const onceOption = `单次授权：仅允许当前调用由工具 ${request.toolName} 写入\n${patterns}`;
+      const sessionOption = `整个会话授权：本会话允许工具 ${request.toolName} 写入\n${patterns}`;
       const denyOption = "拒绝";
-      const selected = await ctx.ui.select(`pi-guard 越界写入审批 (${request.requester})\n${message}`, [allowOption, denyOption]);
-      return selected === allowOption
-        ? { approved: true, reason: `approved for this session by root user: ${roots.join(", ")}` }
-        : { approved: false, reason: selected === denyOption ? "root user denied write-root approval" : "write-root approval was cancelled" };
+      const selected = await ctx.ui.select(
+        `pi-guard 越界写入审批 (${requester})\n${message}`,
+        [onceOption, sessionOption, denyOption],
+      );
+      if (selected === onceOption) return { approved: true, scope: "once", reason: "approved once for the current tool call by root user" };
+      if (selected === sessionOption) return { approved: true, scope: "session", reason: `approved for this session for tool ${request.toolName}` };
+      return { approved: false, reason: selected === denyOption ? "root user denied write-root approval" : "write-root approval was cancelled and denied" };
     }
 
     async function authorizeForwardedRequest(request: WriteRootApprovalRequest, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
@@ -235,11 +340,16 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
 
     async function processWriteRootApproval(decision: Extract<PolicyDecision, { action: "approve-write-root" }>, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
       if (!state.paths || !state.session) return { approved: false, reason: "pi-guard approval state is not initialized" };
-      const alreadyAllowed = decision.approval.canonicalRoots.every((candidate) =>
-        state.paths!.allowedWriteRoots.some((root) => isWithin(candidate, root)));
-      if (alreadyAllowed) {
+      let validated: { paths: string[]; roots: string[] };
+      try {
+        validated = await validateApprovalRequest(decision.approval);
+      } catch (error) {
         finishApprovalTransition(ctx);
-        return { approved: true, reason: "write root was already approved for this session" };
+        return { approved: false, reason: `write-root approval failed canonical validation: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      if (rootsCoveredBySessionGrant(state, decision.approval.toolName, validated.roots)) {
+        finishApprovalTransition(ctx);
+        return { approved: true, scope: "session", reason: `covered by the in-memory session grant for tool ${decision.approval.toolName}` };
       }
 
       let approval: WriteRootApprovalResult;
@@ -254,14 +364,18 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
             sessionId: state.session.sessionId,
             publicKey: state.session.approvalPublicKey,
             requesterId: state.session.requesterId,
+            toolName: decision.approval.toolName,
             summary: decision.approval.summary,
+            canonicalPaths: decision.approval.canonicalPaths,
             canonicalRoots: decision.approval.canonicalRoots,
           });
         } else {
           approval = await promptWriteRootApproval({
             requester: "root",
             requesterId: state.session.requesterId,
+            toolName: decision.approval.toolName,
             summary: decision.approval.summary,
+            canonicalPaths: decision.approval.canonicalPaths,
             canonicalRoots: decision.approval.canonicalRoots,
           }, ctx);
         }
@@ -275,37 +389,44 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       }
 
       try {
-        const canonicalRoots = await validateApprovalRoots(decision.approval.canonicalRoots);
-        const newRoots = canonicalRoots.filter((candidate) =>
-          !state.paths!.allowedWriteRoots.some((root) => isWithin(candidate, root)));
-        if (newRoots.length === 0) {
-          finishApprovalTransition(ctx);
-          return approval;
+        validated = await validateApprovalRequest(decision.approval);
+        if (approval.scope === "session") {
+          let grants = state.sessionWriteRootGrants.get(decision.approval.toolName);
+          if (!grants) {
+            grants = new Set();
+            state.sessionWriteRootGrants.set(decision.approval.toolName, grants);
+          }
+          for (const root of validated.roots) grants.add(root);
         }
-        const candidatePaths = extendGuardPaths(state.paths, newRoots);
-        state.error = "transitioning sandbox for approved write root";
-        setStatus(ctx);
-        await dependencies.resetSandbox();
-        await dependencies.initializeSandbox(candidatePaths, state.config.allowDomains);
-        state.paths = candidatePaths;
-        for (const root of newRoots) state.approvedWriteRoots.add(root);
         finishApprovalTransition(ctx);
         return approval;
       } catch (error) {
-        failClosed(ctx, error, "approved write root was not published; sandbox reinitialization failed closed");
-        return { approved: false, reason: `sandbox reinitialization failed closed: ${error instanceof Error ? error.message : String(error)}` };
+        finishApprovalTransition(ctx);
+        return { approved: false, reason: `approved write root was not applied: ${error instanceof Error ? error.message : String(error)}` };
       }
     }
 
     async function resolveDecision(decision: PolicyDecision, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
-      if (decision.action === "allow") return { approved: true, reason: decision.reason };
+      if (decision.action === "allow") return { approved: true, scope: "once", reason: decision.reason };
       if (decision.action === "deny") return { approved: false, reason: decision.reason };
       if (decision.action === "confirm") {
-        const approved = await approveOrdinary(decision, ctx);
-        return {
-          approved,
-          reason: approved ? "approved by user" : ctx.hasUI ? "user denied pi-guard approval" : "safe mode requires an interactive UI",
-        };
+        try {
+          await validateExactApproval(decision.approval);
+        } catch (error) {
+          return { approved: false, reason: `tool approval failed canonical validation: ${error instanceof Error ? error.message : String(error)}` };
+        }
+        if (exactGrantFor(state, decision.approval)) {
+          return { approved: true, scope: "session", reason: `covered by the in-memory exact session grant for tool ${decision.approval.toolName}` };
+        }
+        const result = await promptExactApproval(decision.approval, decision.reason, ctx);
+        if (!result.approved) return result;
+        try {
+          await validateExactApproval(decision.approval);
+        } catch (error) {
+          return { approved: false, reason: `tool approval changed during review and was denied: ${error instanceof Error ? error.message : String(error)}` };
+        }
+        if (result.scope === "session") rememberExactGrant(state, decision.approval);
+        return result;
       }
       if (!beginApprovalTransition(ctx)) return { approved: false, reason: `pi-guard fail-closed: ${state.error ?? "not ready"}` };
       return serialize(() => processWriteRootApproval(decision, ctx));
@@ -396,7 +517,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       let candidatePaths: GuardPaths;
       try {
         candidate = validateConfig(candidateValue, "pi-guard settings");
-        candidatePaths = extendGuardPaths(await dependencies.preparePaths(state.workspace, candidate), state.approvedWriteRoots);
+        candidatePaths = await dependencies.preparePaths(state.workspace, candidate);
       } catch (error) {
         ctx.ui.notify(`Invalid pi-guard settings: ${error instanceof Error ? error.message : String(error)}`, "error");
         return false;
@@ -499,9 +620,18 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       ...toolShape,
       label: "bash (pi-guard)",
       async execute(id, params, signal, onUpdate) {
+        const extraWriteRoots = state.pendingBashWriteRoots.get(id);
+        state.pendingBashWriteRoots.delete(id);
         if (!state.ready) throw new Error(`pi-guard fail-closed: ${state.error ?? "sandbox is not initialized"}`);
         if (state.mode === "yolo") return createBashTool(state.workspace).execute(id, params, signal, onUpdate);
-        return createBashTool(state.workspace, { operations: dependencies.createSandboxedBashOperations() }).execute(id, params, signal, onUpdate);
+        let operations: BashOperations;
+        if (extraWriteRoots?.length) {
+          if (!state.paths) throw new Error("pi-guard fail-closed: baseline paths are unavailable");
+          operations = dependencies.createSandboxedBashOperations(state.paths, extraWriteRoots);
+        } else {
+          operations = dependencies.createSandboxedBashOperations();
+        }
+        return createBashTool(state.workspace, { operations }).execute(id, params, signal, onUpdate);
       },
     });
 
@@ -579,19 +709,42 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       }
       const approval = await resolveDecision(decision, ctx);
       if (!approval.approved) return { block: true, reason: approval.reason };
+      if (decision.action === "approve-write-root" && event.toolName === "bash") {
+        if (typeof event.toolCallId !== "string" || event.toolCallId.length === 0) {
+          return { block: true, reason: "pi-guard fail-closed: approved Bash call is missing its toolCallId" };
+        }
+        state.pendingBashWriteRoots.set(event.toolCallId, [...decision.approval.canonicalRoots]);
+      }
     });
 
     pi.on("user_bash", async (event, ctx) => {
       if (!state.ready) return { operations: dependencies.createDeniedBashOperations(state.error ?? "sandbox is not initialized") };
       if (state.mode === "yolo") return;
       try {
-        const decision = await decideBash(event.command, state.mode, runtimePolicy(state));
+        const decision = await decideBash(event.command, state.mode, runtimePolicy(state), "user_bash");
         const approval = await resolveDecision(decision, ctx);
         if (!approval.approved) return { operations: dependencies.createDeniedBashOperations(approval.reason) };
-        return { operations: dependencies.createSandboxedBashOperations() };
+        if (decision.action !== "approve-write-root") return { operations: dependencies.createSandboxedBashOperations() };
+        const extraWriteRoots = [...decision.approval.canonicalRoots];
+        return {
+          operations: dependencies.createSandboxedBashOperations(() => {
+            if (!state.ready || state.mode === "yolo" || !state.paths) {
+              throw new Error("pi-guard fail-closed: current baseline paths are unavailable for approved user_bash");
+            }
+            return state.paths;
+          }, extraWriteRoots),
+        };
       } catch (error) {
         return { operations: dependencies.createDeniedBashOperations(`policy failed closed: ${error instanceof Error ? error.message : String(error)}`) };
       }
+    });
+
+    pi.on("tool_execution_end", (event) => {
+      state.pendingBashWriteRoots.delete(event.toolCallId);
+    });
+
+    pi.on("turn_end", () => {
+      state.pendingBashWriteRoots.clear();
     });
 
     pi.on("session_shutdown", async () => {
@@ -624,16 +777,35 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         }
         const lineage = state.session?.lineage ?? {};
         const sandbox = !state.ready ? `failed closed (${state.error ?? "not ready"})` : state.mode === "yolo" ? "disabled" : "enabled for bash/user_bash";
-        const approvedWriteRoots = [...state.approvedWriteRoots].sort();
-        const approvedWriteRootsStatus = approvedWriteRoots.length
-          ? `session-approved write roots:\n${approvedWriteRoots.map((root) => `- ${JSON.stringify(root)}`).join("\n")}`
-          : "session-approved write roots: none";
+        const exactSessionGrantEntries = [...state.sessionExactGrants.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([toolName, grants]) => {
+            const allTargets = [...grants.values()].flat();
+            const targets = allTargets.slice(0, 64).map((target) => truncateForUi(target, 2048));
+            const omitted = allTargets.length - targets.length;
+            return `${toolName}:\n${targets.map((target) => `- ${target}`).join("\n")}${omitted > 0 ? `\n- … ${omitted} additional exact target(s) omitted` : ""}`;
+          });
+        const approvedExactTargetsStatus = exactSessionGrantEntries.length
+          ? `session-approved exact targets by tool:\n${exactSessionGrantEntries.join("\n")}`
+          : "session-approved exact targets by tool: none";
+        const sessionGrantEntries = [...state.sessionWriteRootGrants.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([toolName, roots]) => {
+            const allRoots = [...roots].sort();
+            const displayedRoots = allRoots.slice(0, 64);
+            const omitted = allRoots.length - displayedRoots.length;
+            return `${toolName}:\n${displayedRoots.map((root) => `- ${authorizationRootPattern(root)}`).join("\n")}${omitted > 0 ? `\n- … ${omitted} additional root pattern(s) omitted` : ""}`;
+          });
+        const approvedWriteRootsStatus = sessionGrantEntries.length
+          ? `session-approved write root patterns by tool:\n${sessionGrantEntries.join("\n")}`
+          : "session-approved write root patterns by tool: none";
         const broadWritableDirectories = state.paths ? describeBroadWritableDirectories(state.paths) : [];
         const lines = [
           `pi-guard mode: ${state.mode}${state.ready ? "" : " (not ready)"}`,
           `session id: ${state.session?.sessionId ?? "unavailable"}`,
           `workspace: ${state.workspace}`,
           `sandbox: ${sandbox}`,
+          approvedExactTargetsStatus,
           approvedWriteRootsStatus,
           `lineage: ${Object.keys(lineage).length ? Object.entries(lineage).map(([key, value]) => `${key}=${value}`).join(", ") : "root"}`,
         ];
@@ -645,7 +817,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
           lines.push("⚠ sensitiveDirectories is empty: default read denials for ~/.ssh, ~/.aws, ~/.gnupg are removed");
         }
         if (action === "explain") {
-          lines.push("safe confirms ordinary operations unless every effective Bash command is allowlisted; full-auto auto-approves inside policy; yolo disables every pi-guard control. Root mode changes are runtime-only.");
+          lines.push("safe offers once/session/deny for ordinary operations unless every effective Bash command is allowlisted; exact session grants are isolated by tool and target. Out-of-root writes use separate tool-scoped root-pattern grants. full-auto auto-approves inside policy; yolo disables every pi-guard control. Root mode changes and all session grants are runtime-only.");
         }
         ctx.ui.notify(lines.join("\n"), state.mode === "yolo" || broadWritableDirectories.length > 0 || emptySensitiveDirectories ? "warning" : "info");
       },

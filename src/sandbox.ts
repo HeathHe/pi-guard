@@ -7,11 +7,7 @@ import type { GuardPaths } from "./paths.ts";
 export function sandboxConfig(paths: GuardPaths, allowDomains: string[]): SandboxRuntimeConfig {
   return {
     network: { allowedDomains: [...allowDomains], deniedDomains: [] },
-    filesystem: {
-      denyRead: [...paths.sensitiveDirectories],
-      allowWrite: [...paths.allowedWriteRoots],
-      denyWrite: [...paths.sensitiveDirectories],
-    },
+    filesystem: sandboxFilesystemConfig(paths),
   };
 }
 
@@ -32,11 +28,35 @@ function killTree(child: ReturnType<typeof spawn>): void {
   try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
 }
 
-export function createSandboxedBashOperations(): BashOperations {
+type GuardPathsSource = GuardPaths | (() => GuardPaths);
+
+export function sandboxFilesystemConfig(paths: GuardPaths, extraWriteRoots: readonly string[] = []): NonNullable<SandboxRuntimeConfig["filesystem"]> {
+  return {
+    denyRead: [...paths.sensitiveDirectories],
+    allowWrite: [...new Set([...paths.allowedWriteRoots, ...extraWriteRoots])],
+    denyWrite: [...paths.sensitiveDirectories],
+  };
+}
+
+export function supportsPerExecutionFilesystemPolicy(): boolean {
+  return SandboxManager.isSupportedPlatform() && (process.platform === "darwin" || process.platform === "linux");
+}
+
+export function createSandboxedBashOperations(paths?: GuardPathsSource, extraWriteRoots?: readonly string[]): BashOperations {
+  const capturedExtraWriteRoots = extraWriteRoots ? [...extraWriteRoots] : undefined;
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
       if (!existsSync(cwd)) throw new Error(`working directory does not exist: ${cwd}`);
-      const wrappedCommand = await SandboxManager.wrapWithSandbox(command);
+      let customConfig: Partial<SandboxRuntimeConfig> | undefined;
+      if (capturedExtraWriteRoots?.length) {
+        if (!supportsPerExecutionFilesystemPolicy()) {
+          throw new Error(`pi-guard per-execution filesystem policy is not supported on ${process.platform}`);
+        }
+        if (!paths) throw new Error("pi-guard per-execution filesystem policy is missing current baseline paths");
+        const currentPaths = typeof paths === "function" ? paths() : paths;
+        customConfig = { filesystem: sandboxFilesystemConfig(currentPaths, capturedExtraWriteRoots) };
+      }
+      const wrappedCommand = await SandboxManager.wrapWithSandbox(command, undefined, customConfig);
       return new Promise((resolve, reject) => {
         const child = spawn("bash", ["-c", wrappedCommand], { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
         let timedOut = false;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { GuardMode } from "./mode.ts";
@@ -5,18 +6,84 @@ import { analyzeBash, type BashAnalysis, type BashCommand } from "./bash-parser.
 import { canonicalizePath, checkPathWithinRoots, checkWorkspacePath, isSensitivePath, isWithin, type GuardPaths } from "./paths.ts";
 
 export interface WriteRootApproval {
+  toolName: string;
   canonicalRoots: string[];
   canonicalPaths: string[];
   summary: string;
 }
 
+export interface ExactApproval {
+  toolName: string;
+  grantKey: string;
+  canonicalPaths: string[];
+  summary: string;
+  authorizationTargets: string[];
+}
+
 export type PolicyDecision =
   | { action: "allow"; reason: string }
-  | { action: "confirm"; reason: string }
+  | { action: "confirm"; reason: string; approval: ExactApproval }
   | { action: "deny"; reason: string }
   | { action: "approve-write-root"; reason: string; approval: WriteRootApproval };
 
 const ALLOW: PolicyDecision = { action: "allow", reason: "allowed by guard mode" };
+const SUMMARY_LIMIT = 4096;
+const TARGET_LIMIT = 2048;
+
+function truncateForDisplay(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 20))}… [${value.length} chars]`;
+}
+
+function textStatistics(value: unknown): string {
+  if (typeof value !== "string") return "content not supplied";
+  const lines = value.length === 0 ? 0 : value.split(/\r?\n/).length;
+  return `${lines} line${lines === 1 ? "" : "s"}, ${value.length} character${value.length === 1 ? "" : "s"}`;
+}
+
+function redactCommandForDisplay(command: string): string {
+  return command
+    .replace(/\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY)[A-Z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s]+)/gi, "$1=[REDACTED]")
+    .replace(/(--(?:access-token|api-key|auth-token|password|passwd|secret|token))(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s]+)/gi, "$1=[REDACTED]")
+    .replace(/\b(authorization:\s*bearer)\s+[^\s]+/gi, "$1 [REDACTED]")
+    .replace(/(https?:\/\/)[^@\s/]+@/gi, "$1[REDACTED]@");
+}
+
+function editStatistics(input: Record<string, unknown>): string {
+  if (Array.isArray(input.edits)) {
+    const replacements = input.edits.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object");
+    const oldText = replacements.map((item) => typeof item.oldText === "string" ? item.oldText : "").join("");
+    const newText = replacements.map((item) => typeof item.newText === "string" ? item.newText : "").join("");
+    return `${replacements.length} replacement${replacements.length === 1 ? "" : "s"}; old text: ${textStatistics(oldText)}; new text: ${textStatistics(newText)}`;
+  }
+  return `old text: ${textStatistics(input.oldText)}; new text: ${textStatistics(input.newText)}`;
+}
+
+function toolMutationSummary(toolName: "write" | "edit", canonicalPath: string, input: Record<string, unknown>): string {
+  const details = toolName === "write" ? `content: ${textStatistics(input.content)}` : editStatistics(input);
+  return truncateForDisplay(`${toolName}: ${canonicalPath} (${details})`, SUMMARY_LIMIT);
+}
+
+function exactApprovalDecision(
+  toolName: string,
+  grantKey: string,
+  canonicalPaths: string[],
+  summary: string,
+  authorizationTargets: string[],
+  reason: string,
+): PolicyDecision {
+  return {
+    action: "confirm",
+    reason,
+    approval: {
+      toolName,
+      grantKey,
+      canonicalPaths,
+      summary: truncateForDisplay(summary, SUMMARY_LIMIT),
+      authorizationTargets: authorizationTargets.map((target) => truncateForDisplay(target, TARGET_LIMIT)),
+    },
+  };
+}
+
 const hardCommands = new Set(["sudo", "doas", "shutdown", "reboot", "mount", "umount"]);
 const wrappers = new Set(["command", "exec", "env", "nohup", "xargs"]);
 const mutatingCommands = new Set(["rm", "mv", "cp", "touch", "mkdir", "chmod", "chown", "tee", "truncate", "install", "ln"]);
@@ -102,13 +169,13 @@ async function canonicalApprovalRoot(candidate: ApprovalCandidate): Promise<stri
   return dirname(candidate.canonicalPath);
 }
 
-async function approvalDecision(summary: string, candidates: ApprovalCandidate[], reason: string): Promise<PolicyDecision> {
+async function approvalDecision(toolName: string, summary: string, candidates: ApprovalCandidate[], reason: string): Promise<PolicyDecision> {
   const canonicalPaths = [...new Set(candidates.map((item) => item.canonicalPath))];
   const canonicalRoots = [...new Set(await Promise.all(candidates.map(canonicalApprovalRoot)))];
   return {
     action: "approve-write-root",
     reason,
-    approval: { canonicalRoots, canonicalPaths, summary: summary.slice(0, 4096) },
+    approval: { toolName, canonicalRoots, canonicalPaths, summary: truncateForDisplay(summary, SUMMARY_LIMIT) },
   };
 }
 
@@ -130,7 +197,12 @@ function isAllowedWritePath(canonicalPath: string, policy: RuntimePolicy): boole
  * Evaluate an already-validated AST. Unoverrideable command denials complete
  * before the only escalation class: writes beyond the current canonical roots.
  */
-export async function evaluateBashAnalysis(analysis: BashAnalysis, mode: Exclude<GuardMode, "yolo">, policy: RuntimePolicy): Promise<PolicyDecision> {
+export async function evaluateBashAnalysis(
+  analysis: BashAnalysis,
+  mode: Exclude<GuardMode, "yolo">,
+  policy: RuntimePolicy,
+  toolName = "bash",
+): Promise<PolicyDecision> {
   const commands = analysis.commands.map(effectiveCommand);
 
   for (const effective of commands) {
@@ -179,7 +251,7 @@ export async function evaluateBashAnalysis(analysis: BashAnalysis, mode: Exclude
   }
 
   if (candidates.length > 0) {
-    return approvalDecision(`Bash: ${analysis.source}`, candidates, "Bash may write outside the currently allowed roots");
+    return approvalDecision(toolName, `Bash: ${analysis.source}`, candidates, "Bash may write outside the currently allowed roots");
   }
 
   if (mode === "safe" && commands.length > 0) {
@@ -188,10 +260,22 @@ export async function evaluateBashAnalysis(analysis: BashAnalysis, mode: Exclude
       return { action: "allow", reason: "all effective commands are configured for safe-mode auto-approval" };
     }
   }
-  return mode === "safe" ? { action: "confirm", reason: `run Bash in OS sandbox: ${analysis.source}` } : ALLOW;
+  if (mode !== "safe") return ALLOW;
+  const commandDigest = createHash("sha256").update(analysis.source).digest("hex");
+  const redactedCommand = redactCommandForDisplay(analysis.source);
+  const displayedCommand = truncateForDisplay(redactedCommand, TARGET_LIMIT);
+  const redactionNotice = redactedCommand === analysis.source ? "" : " (secret-like values redacted from display)";
+  return exactApprovalDecision(
+    toolName,
+    `command-sha256:${commandDigest}`,
+    [],
+    `Bash command${redactionNotice}: ${displayedCommand}`,
+    [`exact command (${analysis.source.length} characters; display may be redacted/truncated): ${JSON.stringify(displayedCommand)}`],
+    "run Bash in the OS sandbox",
+  );
 }
 
-export async function decideBash(command: string, mode: GuardMode, policy: RuntimePolicy): Promise<PolicyDecision> {
+export async function decideBash(command: string, mode: GuardMode, policy: RuntimePolicy, toolName = "bash"): Promise<PolicyDecision> {
   if (mode === "yolo") return ALLOW;
   let analysis: BashAnalysis;
   try {
@@ -199,7 +283,7 @@ export async function decideBash(command: string, mode: GuardMode, policy: Runti
   } catch (error) {
     return { action: "deny", reason: `Bash parser failed closed: ${error instanceof Error ? error.message : String(error)}` };
   }
-  return evaluateBashAnalysis(analysis, mode, policy);
+  return evaluateBashAnalysis(analysis, mode, policy, toolName);
 }
 
 interface PathValue { value: string; directory: boolean }
@@ -232,7 +316,16 @@ export async function decideTool(input: ToolPolicyInput): Promise<PolicyDecision
     }
     if (input.mode === "safe") {
       const checked = await checkWorkspacePath(path, input.cwd, input.policy.paths.workspace);
-      if (!checked.allowed) return { action: "confirm", reason: `read outside workspace: ${checked.canonical}` };
+      if (!checked.allowed) {
+        return exactApprovalDecision(
+          input.toolName,
+          `exact-path:${checked.canonical}`,
+          [checked.canonical],
+          `read: ${checked.canonical}`,
+          [`exact path: ${checked.canonical}`],
+          `read outside workspace: ${checked.canonical}`,
+        );
+      }
     }
     return ALLOW;
   }
@@ -243,10 +336,20 @@ export async function decideTool(input: ToolPolicyInput): Promise<PolicyDecision
     if (isSensitiveWritePath(checked.canonical, input.policy)) {
       return { action: "deny", reason: `sensitive write path is denied: ${checked.canonical}` };
     }
+    const summary = toolMutationSummary(input.toolName, checked.canonical, input.input);
     if (!checked.allowed) {
-      return approvalDecision(`${input.toolName}: ${checked.canonical}`, [{ canonicalPath: checked.canonical, directory: false }], `${input.toolName} targets a path outside the currently allowed roots`);
+      return approvalDecision(input.toolName, summary, [{ canonicalPath: checked.canonical, directory: false }], `${input.toolName} targets a path outside the currently allowed roots`);
     }
-    return input.mode === "safe" ? { action: "confirm", reason: `${input.toolName} ${checked.canonical}` } : ALLOW;
+    return input.mode === "safe"
+      ? exactApprovalDecision(
+        input.toolName,
+        `exact-path:${checked.canonical}`,
+        [checked.canonical],
+        summary,
+        [`exact path: ${checked.canonical}`],
+        `${input.toolName} targets an allowed write path in safe mode`,
+      )
+      : ALLOW;
   }
   const candidates: ApprovalCandidate[] = [];
   for (const path of pathValues(input.input)) {
@@ -257,7 +360,7 @@ export async function decideTool(input: ToolPolicyInput): Promise<PolicyDecision
     if (!checked.allowed) candidates.push({ canonicalPath: checked.canonical, directory: path.directory });
   }
   if (candidates.length > 0) {
-    return approvalDecision(`${input.toolName}: path-bearing tool call`, candidates, `path-bearing tool ${input.toolName} targets a path outside the currently allowed roots`);
+    return approvalDecision(input.toolName, `${input.toolName}: path-bearing tool call`, candidates, `path-bearing tool ${input.toolName} targets a path outside the currently allowed roots`);
   }
   return ALLOW;
 }
