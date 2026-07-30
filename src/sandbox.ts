@@ -1,25 +1,30 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
 import { SandboxManager, type SandboxRuntimeConfig } from "@anthropic-ai/sandbox-runtime";
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
+import type { GuardPaths } from "./paths.ts";
 
-export function sandboxConfig(workspace: string, allowDomains: string[]): SandboxRuntimeConfig {
+export function sandboxConfig(paths: GuardPaths, allowDomains: string[]): SandboxRuntimeConfig {
   return {
-    network: { allowedDomains: allowDomains, deniedDomains: [] },
+    network: { allowedDomains: [...allowDomains], deniedDomains: [] },
     filesystem: {
-      denyRead: [join(homedir(), ".ssh"), join(homedir(), ".aws"), join(homedir(), ".gnupg")],
-      allowWrite: [workspace, tmpdir()],
-      denyWrite: [],
+      denyRead: [...paths.sensitiveDirectories],
+      allowWrite: [...paths.allowedWriteRoots],
+      denyWrite: [...paths.sensitiveDirectories],
     },
   };
 }
 
-export async function initializeSandbox(workspace: string, allowDomains: string[]): Promise<void> {
+export async function initializeSandbox(paths: GuardPaths, allowDomains: string[]): Promise<void> {
   if (!SandboxManager.isSupportedPlatform()) throw new Error(`sandbox-runtime does not support ${process.platform}`);
-  await SandboxManager.initialize(sandboxConfig(workspace, allowDomains));
+  await SandboxManager.initialize(sandboxConfig(paths, allowDomains));
 }
+
+/** Filesystem policy is intentionally never hot-updated through this function. */
+export async function updateSandboxNetwork(paths: GuardPaths, allowDomains: string[]): Promise<void> {
+  await SandboxManager.updateConfig(sandboxConfig(paths, allowDomains));
+}
+
 export async function resetSandbox(): Promise<void> { if (SandboxManager.isSandboxingEnabled()) await SandboxManager.reset(); }
 
 function killTree(child: ReturnType<typeof spawn>): void {
