@@ -1,10 +1,12 @@
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from "node:crypto";
-import { access, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, link, lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 const DEFAULT_POLL_MS = 50;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_STRING = 4096;
 
 export interface ApprovalSigningIdentity {
   privateKey: KeyObject;
@@ -46,21 +48,37 @@ export function createApprovalSigningIdentity(): ApprovalSigningIdentity {
 
 export type ApprovalScope = "once" | "session";
 
-export interface WriteRootApprovalRequest {
+interface ApprovalRequestCommon {
   requester: "root" | "child";
   requesterId: string;
   toolName: string;
   summary: string;
   canonicalPaths: string[];
+}
+
+export interface WriteRootApprovalRequest extends ApprovalRequestCommon {
+  kind: "write-root";
   canonicalRoots: string[];
 }
 
-export type WriteRootApprovalResult =
+export interface ExactTargetApprovalRequest extends ApprovalRequestCommon {
+  kind: "exact-target";
+  grantKey: string;
+  authorizationTargets: string[];
+  policyReason: string;
+}
+
+export type ApprovalRequest = WriteRootApprovalRequest | ExactTargetApprovalRequest;
+
+export type ApprovalResult =
   | { approved: true; scope: ApprovalScope; reason: string }
   | { approved: false; reason: string };
 
-interface ForwardedRequestFile {
-  version: 3;
+/** Retained as a source-compatible result alias for callers of the v3 API. */
+export type WriteRootApprovalResult = ApprovalResult;
+
+interface ForwardedRequestCommon {
+  version: 4;
   id: string;
   sessionId: string;
   requester: "child";
@@ -68,12 +86,25 @@ interface ForwardedRequestFile {
   toolName: string;
   summary: string;
   canonicalPaths: string[];
-  canonicalRoots: string[];
   createdAt: number;
 }
 
+interface ForwardedWriteRootRequest extends ForwardedRequestCommon {
+  kind: "write-root";
+  canonicalRoots: string[];
+}
+
+interface ForwardedExactTargetRequest extends ForwardedRequestCommon {
+  kind: "exact-target";
+  grantKey: string;
+  authorizationTargets: string[];
+  policyReason: string;
+}
+
+type ForwardedRequestFile = ForwardedWriteRootRequest | ForwardedExactTargetRequest;
+
 interface ForwardedResponseFile {
-  version: 3;
+  version: 4;
   id: string;
   sessionId: string;
   requestHash: string;
@@ -87,18 +118,36 @@ interface ForwardedResponseFile {
 type UnsignedForwardedResponse = Omit<ForwardedResponseFile, "signature">;
 
 function requestDigest(request: ForwardedRequestFile): string {
-  return createHash("sha256").update(JSON.stringify([
-    request.version,
-    request.id,
-    request.sessionId,
-    request.requester,
-    request.requesterId,
-    request.toolName,
-    request.summary,
-    request.canonicalPaths,
-    request.canonicalRoots,
-    request.createdAt,
-  ])).digest("hex");
+  const fields = request.kind === "write-root"
+    ? [
+      request.version,
+      request.kind,
+      request.id,
+      request.sessionId,
+      request.requester,
+      request.requesterId,
+      request.toolName,
+      request.summary,
+      request.canonicalPaths,
+      request.canonicalRoots,
+      request.createdAt,
+    ]
+    : [
+      request.version,
+      request.kind,
+      request.id,
+      request.sessionId,
+      request.requester,
+      request.requesterId,
+      request.toolName,
+      request.summary,
+      request.grantKey,
+      request.canonicalPaths,
+      request.authorizationTargets,
+      request.policyReason,
+      request.createdAt,
+    ];
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
 function responseSigningPayload(response: UnsignedForwardedResponse): Buffer {
@@ -140,52 +189,125 @@ function isBoundedString(value: unknown, maximum: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maximum;
 }
 
-function isCanonicalPaths(value: unknown, maximumItems: number): value is string[] {
+function isCanonicalPaths(value: unknown, minimumItems: number, maximumItems: number): value is string[] {
   return Array.isArray(value)
-    && value.length > 0
+    && value.length >= minimumItems
     && value.length <= maximumItems
-    && value.every((path) => typeof path === "string" && path.length > 0 && path.length <= 4096 && isAbsolute(path));
+    && value.every((path) => typeof path === "string" && path.length > 0 && path.length <= MAX_STRING && isAbsolute(path));
+}
+
+function isBoundedStrings(value: unknown, minimumItems: number, maximumItems: number, maximumLength: number): value is string[] {
+  return Array.isArray(value)
+    && value.length >= minimumItems
+    && value.length <= maximumItems
+    && value.every((item) => isBoundedString(item, maximumLength));
 }
 
 function isApprovalScope(value: unknown): value is ApprovalScope {
   return value === "once" || value === "session";
 }
 
+function hasExactKeys(value: object, expected: readonly string[]): boolean {
+  const actual = Object.keys(value).sort();
+  const sortedExpected = [...expected].sort();
+  return actual.length === sortedExpected.length && actual.every((key, index) => key === sortedExpected[index]);
+}
+
+function isTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+const commonRequestKeys = [
+  "version", "kind", "id", "sessionId", "requester", "requesterId", "toolName", "summary", "canonicalPaths", "createdAt",
+] as const;
+
 function parseRequest(value: unknown): ForwardedRequestFile | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const item = value as Partial<ForwardedRequestFile>;
-  if (item.version !== PROTOCOL_VERSION || !isSafeId(item.id) || typeof item.sessionId !== "string" || item.requester !== "child") return undefined;
-  if (!isBoundedString(item.requesterId, 256) || !isBoundedString(item.toolName, 256) || !isBoundedString(item.summary, 4096)) return undefined;
-  if (!isCanonicalPaths(item.canonicalPaths, 64) || !isCanonicalPaths(item.canonicalRoots, 32)) return undefined;
-  if (typeof item.createdAt !== "number" || !Number.isFinite(item.createdAt)) return undefined;
-  return item as ForwardedRequestFile;
+  const item = value as Record<string, unknown>;
+  if (item.version !== PROTOCOL_VERSION || !isSafeId(item.id) || !isBoundedString(item.sessionId, 256) || item.requester !== "child") return undefined;
+  if (!isBoundedString(item.requesterId, 256) || !isBoundedString(item.toolName, 256) || !isBoundedString(item.summary, MAX_STRING)) return undefined;
+  if (!isTimestamp(item.createdAt)) return undefined;
+  if (item.kind === "write-root") {
+    if (!hasExactKeys(item, [...commonRequestKeys, "canonicalRoots"])) return undefined;
+    if (!isCanonicalPaths(item.canonicalPaths, 1, 64) || !isCanonicalPaths(item.canonicalRoots, 1, 32)) return undefined;
+    return item as unknown as ForwardedWriteRootRequest;
+  }
+  if (item.kind === "exact-target") {
+    if (!hasExactKeys(item, [...commonRequestKeys, "grantKey", "authorizationTargets", "policyReason"])) return undefined;
+    if (!isBoundedString(item.grantKey, 256) || !isBoundedStrings(item.authorizationTargets, 1, 16, 2048)
+      || !isBoundedString(item.policyReason, MAX_STRING)) return undefined;
+    if ((item.toolName === "bash" || item.toolName === "user_bash") && !isCanonicalPaths(item.canonicalPaths, 0, 0)) return undefined;
+    if ((item.toolName === "read" || item.toolName === "write" || item.toolName === "edit") && !isCanonicalPaths(item.canonicalPaths, 1, 1)) return undefined;
+    if (!new Set(["bash", "user_bash", "read", "write", "edit"]).has(item.toolName as string)) return undefined;
+    return item as unknown as ForwardedExactTargetRequest;
+  }
+  return undefined;
 }
 
 function parseResponse(value: unknown, id: string, sessionId: string): ForwardedResponseFile | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const item = value as Partial<ForwardedResponseFile>;
+  const item = value as Record<string, unknown>;
+  const expectedKeys = item.approved === true
+    ? ["version", "id", "sessionId", "requestHash", "approved", "scope", "reason", "respondedAt", "signature"]
+    : ["version", "id", "sessionId", "requestHash", "approved", "reason", "respondedAt", "signature"];
+  if (!hasExactKeys(item, expectedKeys)) return undefined;
   if (item.version !== PROTOCOL_VERSION || item.id !== id || item.sessionId !== sessionId || typeof item.approved !== "boolean") return undefined;
   if (typeof item.requestHash !== "string" || !/^[a-f0-9]{64}$/.test(item.requestHash)) return undefined;
   if (item.approved ? !isApprovalScope(item.scope) : item.scope !== undefined) return undefined;
-  if (!isBoundedString(item.reason, 4096)) return undefined;
-  if (typeof item.respondedAt !== "number" || !Number.isFinite(item.respondedAt)) return undefined;
+  if (!isBoundedString(item.reason, MAX_STRING) || !isTimestamp(item.respondedAt)) return undefined;
   if (typeof item.signature !== "string" || decodeBase64(item.signature)?.length !== 64) return undefined;
-  return item as ForwardedResponseFile;
+  return item as unknown as ForwardedResponseFile;
 }
 
-async function readJson(path: string): Promise<unknown> {
-  const source = await readFile(path, "utf8");
-  return JSON.parse(source) as unknown;
+interface ReadyMarker {
+  version: 4;
+  sessionId: string;
+  publicKey: string;
+  startedAt: number;
 }
 
+function parseMarker(value: unknown): ReadyMarker | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  if (!hasExactKeys(item, ["version", "sessionId", "publicKey", "startedAt"])) return undefined;
+  if (item.version !== PROTOCOL_VERSION || !isBoundedString(item.sessionId, 256) || !isApprovalPublicKey(item.publicKey) || !isTimestamp(item.startedAt)) return undefined;
+  return item as unknown as ReadyMarker;
+}
+
+async function assertSecureDirectory(path: string): Promise<void> {
+  const direct = await lstat(path);
+  if (!direct.isDirectory() || direct.isSymbolicLink()) throw new Error(`approval path is not a real directory: ${path}`);
+  if ((direct.mode & 0o077) !== 0) throw new Error(`approval directory is not owner-only: ${path}`);
+  const getuid = process.getuid;
+  if (typeof getuid !== "function" || direct.uid !== getuid()) throw new Error(`approval directory is not owned by the current user: ${path}`);
+  const resolved = await realpath(path);
+  const target = await lstat(resolved);
+  if (!target.isDirectory() || target.dev !== direct.dev || target.ino !== direct.ino) throw new Error(`approval directory did not resolve to itself: ${path}`);
+}
+
+async function readSecureJson(path: string): Promise<unknown> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const item = await handle.stat();
+    if (!item.isFile()) throw new Error(`approval path is not a regular file: ${path}`);
+    if ((item.mode & 0o077) !== 0) throw new Error(`approval file is not owner-only: ${path}`);
+    const getuid = process.getuid;
+    if (typeof getuid !== "function" || item.uid !== getuid()) throw new Error(`approval file is not owned by the current user: ${path}`);
+    const source = await handle.readFile({ encoding: "utf8" });
+    return JSON.parse(source) as unknown;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Atomically publishes a new owner-only file and refuses to replace a pre-created destination. */
 async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, `${JSON.stringify(value)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    await rename(temporary, path);
-  } catch (error) {
+    await link(temporary, path);
+  } finally {
     await rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
   }
 }
 
@@ -193,7 +315,7 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-export interface ForwardApprovalOptions extends Omit<WriteRootApprovalRequest, "requester"> {
+interface ForwardTransportOptions {
   tempDirectory: string;
   sessionId: string;
   publicKey: string;
@@ -202,36 +324,67 @@ export interface ForwardApprovalOptions extends Omit<WriteRootApprovalRequest, "
   idFactory?: () => string;
 }
 
+export type ForwardWriteRootApprovalOptions = ForwardTransportOptions
+  & Omit<WriteRootApprovalRequest, "requester" | "kind">;
+export type ForwardExactTargetApprovalOptions = ForwardTransportOptions
+  & Omit<ExactTargetApprovalRequest, "requester" | "kind">;
+export type ForwardApprovalOptions = ForwardTransportOptions & (
+  | ({ kind: "write-root" } & Omit<WriteRootApprovalRequest, "requester" | "kind">)
+  | ({ kind: "exact-target" } & Omit<ExactTargetApprovalRequest, "requester" | "kind">)
+);
+
+function validateForwardOptions(options: ForwardApprovalOptions): boolean {
+  if (!isBoundedString(options.sessionId, 256) || !isBoundedString(options.requesterId, 256)
+    || !isBoundedString(options.toolName, 256) || !isBoundedString(options.summary, MAX_STRING)) return false;
+  if (options.kind === "write-root") {
+    return isCanonicalPaths(options.canonicalPaths, 1, 64) && isCanonicalPaths(options.canonicalRoots, 1, 32);
+  }
+  if (!isBoundedString(options.grantKey, 256) || !isBoundedStrings(options.authorizationTargets, 1, 16, 2048)
+    || !isBoundedString(options.policyReason, MAX_STRING)) return false;
+  if (options.toolName === "bash" || options.toolName === "user_bash") return isCanonicalPaths(options.canonicalPaths, 0, 0);
+  if (options.toolName === "read" || options.toolName === "write" || options.toolName === "edit") return isCanonicalPaths(options.canonicalPaths, 1, 1);
+  return false;
+}
+
 /** Child-side one-hop forwarding. Every missing/invalid/error outcome is a denial. */
-export async function requestForwardedWriteRootApproval(options: ForwardApprovalOptions): Promise<WriteRootApprovalResult> {
+export async function requestForwardedApproval(options: ForwardApprovalOptions): Promise<ApprovalResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const publicKey = decodeApprovalPublicKey(options.publicKey);
   if (!publicKey) return { approved: false, reason: "pi-guard child is missing a valid inherited approval public key" };
-  const location = approvalForwardingPaths(options.tempDirectory, options.sessionId);
-  const id = (options.idFactory ?? randomUUID)();
-  if (!isSafeId(id)) return { approved: false, reason: "pi-guard approval protocol generated an invalid request ID" };
-  if (!isBoundedString(options.requesterId, 256) || !isBoundedString(options.toolName, 256)
-    || !isBoundedString(options.summary, 4096) || !isCanonicalPaths(options.canonicalPaths, 64)
-    || !isCanonicalPaths(options.canonicalRoots, 32)) {
+  if (!isBoundedString(options.tempDirectory, MAX_STRING) || !isAbsolute(options.tempDirectory) || !validateForwardOptions(options)) {
     return { approved: false, reason: "pi-guard approval protocol rejected invalid request details" };
   }
+  const location = approvalForwardingPaths(options.tempDirectory, options.sessionId);
+  let id: string;
+  try {
+    id = (options.idFactory ?? randomUUID)();
+  } catch (error) {
+    return { approved: false, reason: `pi-guard approval protocol could not generate a request ID: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (!isSafeId(id)) return { approved: false, reason: "pi-guard approval protocol generated an invalid request ID" };
 
   const requestPath = join(location.requests, `${id}.json`);
   const responsePath = join(location.responses, `${id}.json`);
   try {
-    const marker = await readJson(location.marker);
-    if (!marker || typeof marker !== "object" || (marker as { version?: unknown }).version !== PROTOCOL_VERSION
-      || (marker as { sessionId?: unknown }).sessionId !== options.sessionId
-      || (marker as { publicKey?: unknown }).publicKey !== options.publicKey) {
+    await Promise.all([
+      assertSecureDirectory(location.root),
+      assertSecureDirectory(location.requests),
+      assertSecureDirectory(location.responses),
+    ]);
+    const marker = parseMarker(await readSecureJson(location.marker));
+    if (!marker || marker.sessionId !== options.sessionId || marker.publicKey !== options.publicKey) {
       return { approved: false, reason: "pi-guard root approval server marker is invalid or unauthenticated" };
     }
     await Promise.all([access(location.requests), access(location.responses)]);
+    if (await access(responsePath).then(() => true, () => false)) {
+      return { approved: false, reason: "pi-guard approval protocol found a pre-created response file" };
+    }
   } catch (error) {
     return { approved: false, reason: `no reachable interactive root approval server: ${error instanceof Error ? error.message : String(error)}` };
   }
 
-  const request: ForwardedRequestFile = {
+  const common: ForwardedRequestCommon = {
     version: PROTOCOL_VERSION,
     id,
     sessionId: options.sessionId,
@@ -240,9 +393,17 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
     toolName: options.toolName,
     summary: options.summary,
     canonicalPaths: [...options.canonicalPaths],
-    canonicalRoots: [...options.canonicalRoots],
     createdAt: Date.now(),
   };
+  const request: ForwardedRequestFile = options.kind === "write-root"
+    ? { ...common, kind: "write-root", canonicalRoots: [...options.canonicalRoots] }
+    : {
+      ...common,
+      kind: "exact-target",
+      grantKey: options.grantKey,
+      authorizationTargets: [...options.authorizationTargets],
+      policyReason: options.policyReason,
+    };
 
   try {
     await writeJsonAtomic(requestPath, request);
@@ -251,15 +412,12 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
   }
 
   try {
-    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const deadline = Date.now() + Math.max(0, Math.min(timeoutMs, 300_000));
     while (Date.now() < deadline) {
       try {
-        const responseValue = await readJson(responsePath);
-        const response = parseResponse(responseValue, id, options.sessionId);
+        const response = parseResponse(await readSecureJson(responsePath), id, options.sessionId);
         if (!response) return { approved: false, reason: "invalid or mismatched root approval response" };
-        if (response.requestHash !== requestDigest(request)) {
-          return { approved: false, reason: "root approval response does not match the child request" };
-        }
+        if (response.requestHash !== requestDigest(request)) return { approved: false, reason: "root approval response does not match the child request" };
         const signature = decodeBase64(response.signature);
         if (!signature || !verify(null, responseSigningPayload(response), publicKey, signature)) {
           return { approved: false, reason: "unauthenticated root approval response" };
@@ -272,12 +430,17 @@ export async function requestForwardedWriteRootApproval(options: ForwardApproval
           return { approved: false, reason: `could not read root approval response: ${error instanceof Error ? error.message : String(error)}` };
         }
       }
-      await sleep(Math.max(1, pollMs));
+      await sleep(Math.max(1, Math.min(pollMs, 10_000)));
     }
     return { approved: false, reason: "timed out waiting for interactive root approval" };
   } finally {
     await Promise.all([rm(requestPath, { force: true }), rm(responsePath, { force: true })]).catch(() => undefined);
   }
+}
+
+/** Compatibility helper for write-root callers; the wire request is still strict v4. */
+export function requestForwardedWriteRootApproval(options: ForwardWriteRootApprovalOptions): Promise<ApprovalResult> {
+  return requestForwardedApproval({ ...options, kind: "write-root" });
 }
 
 export interface ApprovalServer {
@@ -290,29 +453,32 @@ export interface ApprovalServerOptions {
   sessionId: string;
   signingKey: KeyObject;
   pollMs?: number;
-  decide(request: WriteRootApprovalRequest): Promise<WriteRootApprovalResult>;
+  decide(request: ApprovalRequest): Promise<ApprovalResult>;
 }
 
-/** Root-side, session-scoped inbox. It serves child requests only. */
-export function createWriteRootApprovalServer(options: ApprovalServerOptions): ApprovalServer {
+/** Root-side, session-scoped v4 inbox. It serves direct child requests only. */
+export function createApprovalServer(options: ApprovalServerOptions): ApprovalServer {
   const location = approvalForwardingPaths(options.tempDirectory, options.sessionId);
+  const parent = join(options.tempDirectory, "pi-guard-approvals");
   const publicKey = encodeApprovalPublicKey(options.signingKey);
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   let timer: NodeJS.Timeout | undefined;
   let stopped = true;
   let processing = false;
+  let ownsRoot = false;
 
   async function processInbox(): Promise<void> {
     if (processing || stopped) return;
     processing = true;
     try {
+      await Promise.all([assertSecureDirectory(location.root), assertSecureDirectory(location.requests), assertSecureDirectory(location.responses)]);
       const names = (await readdir(location.requests)).filter((name) => name.endsWith(".json")).sort();
       for (const name of names) {
         if (stopped) return;
         const requestPath = join(location.requests, name);
         let request: ForwardedRequestFile | undefined;
         try {
-          request = parseRequest(await readJson(requestPath));
+          request = parseRequest(await readSecureJson(requestPath));
         } catch {
           request = undefined;
         }
@@ -321,16 +487,30 @@ export function createWriteRootApprovalServer(options: ApprovalServerOptions): A
           continue;
         }
 
-        let decision: WriteRootApprovalResult;
-        try {
-          decision = await options.decide({
+        const publicRequest: ApprovalRequest = request.kind === "write-root"
+          ? {
+            kind: "write-root",
             requester: "child",
             requesterId: request.requesterId,
             toolName: request.toolName,
             summary: request.summary,
-            canonicalPaths: request.canonicalPaths,
-            canonicalRoots: request.canonicalRoots,
-          });
+            canonicalPaths: [...request.canonicalPaths],
+            canonicalRoots: [...request.canonicalRoots],
+          }
+          : {
+            kind: "exact-target",
+            requester: "child",
+            requesterId: request.requesterId,
+            toolName: request.toolName,
+            summary: request.summary,
+            grantKey: request.grantKey,
+            canonicalPaths: [...request.canonicalPaths],
+            authorizationTargets: [...request.authorizationTargets],
+            policyReason: request.policyReason,
+          };
+        let decision: ApprovalResult;
+        try {
+          decision = await options.decide(publicRequest);
         } catch (error) {
           decision = { approved: false, reason: `root approval handler failed closed: ${error instanceof Error ? error.message : String(error)}` };
         }
@@ -368,19 +548,32 @@ export function createWriteRootApprovalServer(options: ApprovalServerOptions): A
     if (stopped) return;
     timer = setTimeout(() => {
       void processInbox().finally(schedule);
-    }, Math.max(1, pollMs));
+    }, Math.max(1, Math.min(pollMs, 10_000)));
     timer.unref();
   }
 
   return {
     async start() {
-      stopped = false;
-      await rm(location.root, { recursive: true, force: true });
+      if (!isBoundedString(options.sessionId, 256)) throw new Error("pi-guard approval server received an invalid session ID");
+      try {
+        await mkdir(parent, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      await assertSecureDirectory(parent);
+      await mkdir(location.root, { mode: 0o700 });
+      ownsRoot = true;
       await Promise.all([
-        mkdir(location.requests, { recursive: true, mode: 0o700 }),
-        mkdir(location.responses, { recursive: true, mode: 0o700 }),
+        mkdir(location.requests, { mode: 0o700 }),
+        mkdir(location.responses, { mode: 0o700 }),
+      ]);
+      await Promise.all([
+        assertSecureDirectory(location.root),
+        assertSecureDirectory(location.requests),
+        assertSecureDirectory(location.responses),
       ]);
       await writeJsonAtomic(location.marker, { version: PROTOCOL_VERSION, sessionId: options.sessionId, publicKey, startedAt: Date.now() });
+      stopped = false;
       await processInbox();
       schedule();
     },
@@ -388,7 +581,11 @@ export function createWriteRootApprovalServer(options: ApprovalServerOptions): A
       stopped = true;
       if (timer) clearTimeout(timer);
       timer = undefined;
-      await rm(location.root, { recursive: true, force: true });
+      if (ownsRoot) await rm(location.root, { recursive: true, force: true });
+      ownsRoot = false;
     },
   };
 }
+
+/** Retained for callers using the former write-root-only factory name. */
+export const createWriteRootApprovalServer = createApprovalServer;

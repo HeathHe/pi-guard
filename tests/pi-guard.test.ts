@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { access, mkdtemp, mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import type { BashOperations, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -15,10 +15,12 @@ import {
   approvalForwardingPaths,
   createApprovalSigningIdentity,
   createWriteRootApprovalServer,
+  requestForwardedApproval,
   requestForwardedWriteRootApproval,
   type ApprovalScope,
   type ApprovalSigningIdentity,
   type ForwardApprovalOptions,
+  type ForwardWriteRootApprovalOptions,
   type WriteRootApprovalResult,
 } from "../src/approval.ts";
 import { createDefaultConfig, loadConfig, saveConfigAtomic, validateConfig, type GuardConfig } from "../src/config.ts";
@@ -40,8 +42,8 @@ import { startGuardSession } from "../src/session.ts";
 const fixture = async () => mkdtemp(join(tmpdir(), "pi-guard-test-"));
 const config = (overrides: Partial<GuardConfig> = {}): GuardConfig => ({ ...createDefaultConfig(), ...overrides });
 
-type TestForwardedRequest = {
-  version: 3;
+type TestForwardedRequestCommon = {
+  version: 4;
   id: string;
   sessionId: string;
   requester: "child";
@@ -49,12 +51,16 @@ type TestForwardedRequest = {
   toolName: string;
   summary: string;
   canonicalPaths: string[];
-  canonicalRoots: string[];
   createdAt: number;
 };
 
+type TestForwardedRequest = TestForwardedRequestCommon & (
+  | { kind: "write-root"; canonicalRoots: string[] }
+  | { kind: "exact-target"; grantKey: string; authorizationTargets: string[]; policyReason: string }
+);
+
 type TestUnsignedForwardedResponse = {
-  version: 3;
+  version: 4;
   id: string;
   sessionId: string;
   requestHash: string;
@@ -65,18 +71,13 @@ type TestUnsignedForwardedResponse = {
 };
 
 function testRequestDigest(request: TestForwardedRequest): string {
-  return createHash("sha256").update(JSON.stringify([
-    request.version,
-    request.id,
-    request.sessionId,
-    request.requester,
-    request.requesterId,
-    request.toolName,
-    request.summary,
-    request.canonicalPaths,
-    request.canonicalRoots,
-    request.createdAt,
-  ])).digest("hex");
+  const fields = request.kind === "write-root"
+    ? [request.version, request.kind, request.id, request.sessionId, request.requester, request.requesterId,
+      request.toolName, request.summary, request.canonicalPaths, request.canonicalRoots, request.createdAt]
+    : [request.version, request.kind, request.id, request.sessionId, request.requester, request.requesterId,
+      request.toolName, request.summary, request.grantKey, request.canonicalPaths, request.authorizationTargets,
+      request.policyReason, request.createdAt];
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
 function testResponsePayload(response: TestUnsignedForwardedResponse): Buffer {
@@ -99,7 +100,7 @@ function signedTestResponse(
   scope: ApprovalScope = "once",
 ) {
   const unsigned: TestUnsignedForwardedResponse = {
-    version: 3,
+    version: 4,
     id: request.id,
     sessionId: request.sessionId,
     requestHash: testRequestDigest(request),
@@ -114,6 +115,20 @@ function signedTestResponse(
 async function waitForRequest(path: string): Promise<TestForwardedRequest> {
   while (await access(path).then(() => false, () => true)) await new Promise((resolve) => setImmediate(resolve));
   return JSON.parse(await readFile(path, "utf8")) as TestForwardedRequest;
+}
+
+async function writeProtocolFile(path: string, value: unknown): Promise<void> {
+  await writeFile(path, JSON.stringify(value), { mode: 0o600 });
+  await chmod(path, 0o600);
+}
+
+async function prepareManualForwarding(tempDirectory: string, sessionId: string, identity: ApprovalSigningIdentity) {
+  const location = approvalForwardingPaths(tempDirectory, sessionId);
+  await mkdir(location.requests, { recursive: true, mode: 0o700 });
+  await mkdir(location.responses, { recursive: true, mode: 0o700 });
+  await Promise.all([chmod(location.root, 0o700), chmod(location.requests, 0o700), chmod(location.responses, 0o700)]);
+  await writeProtocolFile(location.marker, { version: 4, sessionId, publicKey: identity.publicKey, startedAt: Date.now() });
+  return location;
 }
 async function policy(workspace: string, overrides: Partial<GuardConfig> = {}): Promise<RuntimePolicy> {
   const candidate = config(overrides);
@@ -397,6 +412,7 @@ type AsyncHandler = (...args: any[]) => any;
 interface HarnessOptions {
   config?: GuardConfig;
   child?: boolean;
+  childMode?: "safe" | "full-auto" | "yolo";
   forwardApproval?: (options: ForwardApprovalOptions) => Promise<WriteRootApprovalResult>;
   initializeSandbox?: (call: number) => Promise<void>;
   resetSandbox?: (call: number) => Promise<void>;
@@ -416,7 +432,7 @@ async function createExtensionHarness(options: HarnessOptions = {}) {
   const originalEnv = Object.fromEntries(keys.map((key) => [key, process.env[key]])) as Record<(typeof keys)[number], string | undefined>;
   if (options.child) {
     process.env.PI_SUBAGENT_CHILD = "1";
-    process.env.PI_GUARD_MODE = "full-auto";
+    process.env.PI_GUARD_MODE = options.childMode ?? "full-auto";
     process.env.PI_GUARD_SESSION_ID = "inherited-session";
     process.env.PI_GUARD_APPROVAL_DEPTH = "0";
     process.env.PI_GUARD_APPROVAL_PUBLIC_KEY = createApprovalSigningIdentity().publicKey;
@@ -484,7 +500,7 @@ async function createExtensionHarness(options: HarnessOptions = {}) {
     },
     resolveWorkspace,
     preparePaths: (workspace, candidate) => prepareGuardPaths(workspace, candidate.sensitiveDirectories, candidate.writableDirectories),
-    requestForwardedApproval: options.forwardApproval ?? requestForwardedWriteRootApproval,
+    requestForwardedApproval: options.forwardApproval ?? requestForwardedApproval,
     initializeParser: async () => { counters.parser += 1; },
     initializeSandbox: async () => {
       counters.initialize += 1;
@@ -691,13 +707,10 @@ test("ordinary safe approvals use exact tool-scoped session grants and leak-limi
 
   harness.selects.push("@session");
   assert.equal((await harness.toolCall("write", { path: target, content: secretContent }))?.block, undefined);
-  assert.equal(harness.selectOptions[0]?.length, 3);
-  assert.match(harness.selectOptions[0]?.[0] ?? "", /单次授权/);
-  assert.match(harness.selectOptions[0]?.[1] ?? "", /整个会话授权.*exact target/s);
-  assert.equal(harness.selectOptions[0]?.[2], "拒绝");
+  assert.deepEqual(harness.selectOptions[0], ["允许一次", "本会话允许相同目标", "拒绝"]);
   const writePrompt = harness.selectPrompts[0] ?? "";
-  assert.match(writePrompt, /Requester: root/);
-  assert.match(writePrompt, /Tool: write/);
+  assert.match(writePrompt, /请求者：root/);
+  assert.match(writePrompt, /使用工具：write（写入文件）/);
   assert.match(writePrompt, /2 lines, 28 characters/);
   assert.ok(writePrompt.includes(`exact path: ${canonicalTarget}`));
   assert.doesNotMatch(writePrompt, /TOP_SECRET_VALUE|second line/);
@@ -710,7 +723,7 @@ test("ordinary safe approvals use exact tool-scoped session grants and leak-limi
   const deniedEdit = await harness.toolCall("edit", { path: target, oldText: "OLD_SECRET", newText: "NEW_SECRET" });
   assert.equal(deniedEdit?.block, true, "the same path for another tool must not reuse the write grant");
   const editPrompt = harness.selectPrompts.at(-1) ?? "";
-  assert.match(editPrompt, /Tool: edit/);
+  assert.match(editPrompt, /使用工具：edit（编辑文件）/);
   assert.match(editPrompt, /old text: 1 line, 10 characters; new text: 1 line, 10 characters/);
   assert.doesNotMatch(editPrompt, /OLD_SECRET|NEW_SECRET/);
 
@@ -718,7 +731,7 @@ test("ordinary safe approvals use exact tool-scoped session grants and leak-limi
   harness.selects.push("@session");
   assert.equal((await harness.toolCall("bash", { command }))?.block, undefined);
   const bashPrompt = harness.selectPrompts.at(-1) ?? "";
-  assert.match(bashPrompt, /Tool: bash/);
+  assert.match(bashPrompt, /使用工具：bash（执行 Bash 命令）/);
   assert.match(bashPrompt, /API_TOKEN=\[REDACTED\]/);
   assert.doesNotMatch(bashPrompt, /supersecret/);
   const bashPromptCount = harness.selectPrompts.length;
@@ -773,16 +786,13 @@ test("write-root UI has exactly once/session/deny and discloses requester, tool,
 
   harness.selects.push("@once");
   assert.equal((await harness.toolCall("write", { path: target }))?.block, undefined);
-  assert.equal(harness.selectOptions[0]?.length, 3);
-  assert.match(harness.selectOptions[0]?.[0] ?? "", /单次授权.*当前调用.*工具 write/s);
-  assert.match(harness.selectOptions[0]?.[1] ?? "", /整个会话授权.*工具 write/s);
-  assert.equal(harness.selectOptions[0]?.[2], "拒绝");
+  assert.deepEqual(harness.selectOptions[0], ["允许一次", "本会话允许此写入范围", "拒绝"]);
   const prompt = harness.selectPrompts[0] ?? "";
-  assert.match(prompt, /Requester: root/);
-  assert.match(prompt, /Tool: write/);
-  assert.ok(prompt.includes(`Operation summary: write: ${target}`));
-  assert.ok(prompt.includes(`Detected canonical path(s):\n- ${target}`));
-  assert.ok(prompt.includes(`Authorization root pattern(s):\n- ${directory}/**`));
+  assert.match(prompt, /请求者：root/);
+  assert.match(prompt, /使用工具：write（写入文件）/);
+  assert.ok(prompt.includes(`具体操作：write: ${target}`));
+  assert.ok(prompt.includes(`涉及路径：\n- ${target}`));
+  assert.ok(prompt.includes(`授权范围：\n- ${directory}/**`));
 
   harness.selects.push("@deny");
   assert.equal((await harness.toolCall("write", { path: join(directory, "denied.txt") }))?.block, true);
@@ -817,8 +827,8 @@ test("session grants are tool-scoped and require every requested root to be cove
   harness.selects.push("@session");
   const multiInput = { targetPath: [join(firstRoot, "one"), join(secondRoot, "two")] };
   assert.equal((await harness.toolCall("custom", multiInput))?.block, undefined);
-  assert.ok(harness.selectOptions[0]?.[1]?.includes(`${firstRoot}/**`));
-  assert.ok(harness.selectOptions[0]?.[1]?.includes(`${secondRoot}/**`));
+  assert.ok(harness.selectPrompts[0]?.includes(`${firstRoot}/**`));
+  assert.ok(harness.selectPrompts[0]?.includes(`${secondRoot}/**`));
   const promptCount = harness.selectPrompts.length;
   assert.equal((await harness.toolCall("custom", { targetPath: [join(firstRoot, "next"), join(secondRoot, "next")] }))?.block, undefined);
   assert.equal(harness.selectPrompts.length, promptCount, "all roots are covered for the same tool");
@@ -954,13 +964,118 @@ test("direct child records only forwarded session scope while once and deny rema
   assert.equal(forwarded.length, 3, "forwarded session grant is cached only in the requester child");
   assert.equal(forwarded[0]?.toolName, "write");
   assert.deepEqual(forwarded[0]?.canonicalPaths, [join(onceRoot, "one")]);
-  assert.deepEqual(forwarded[0]?.canonicalRoots, [onceRoot]);
+  assert.equal(forwarded[0]?.kind, "write-root");
+  assert.deepEqual(forwarded[0]?.kind === "write-root" ? forwarded[0].canonicalRoots : [], [onceRoot]);
   const denied = await harness.toolCall("edit", { path: join(sessionRoot, "different-tool") });
   assert.equal(denied?.block, true);
   assert.match(denied?.reason ?? "", /root denied/);
   assert.equal(harness.selectPrompts.length, 0);
   assert.equal(harness.counters.reset, 0);
   assert.equal(harness.counters.initialize, 1);
+});
+
+test("safe child forwards ordinary exact approvals, keeps grants local, and never uses child UI", async (t) => {
+  const forwarded: ForwardApprovalOptions[] = [];
+  const harness = await createExtensionHarness({
+    child: true,
+    childMode: "safe",
+    config: config({ defaultMode: "safe", sensitiveDirectories: [] }),
+    forwardApproval: async (options) => {
+      forwarded.push(options);
+      if (options.kind !== "exact-target") return { approved: false, reason: "unexpected write-root" };
+      if (options.toolName === "user_bash") return { approved: false, reason: "root denied user bash" };
+      return {
+        approved: true,
+        scope: options.toolName === "bash" || options.toolName === "edit" ? "once" : "session",
+        reason: "root approved exact target",
+      };
+    },
+  });
+  t.after(() => harness.close());
+
+  const writeTarget = join(harness.ctx.cwd, "child-write.txt");
+  assert.equal((await harness.toolCall("write", { path: writeTarget, content: "first secret body" }))?.block, undefined);
+  assert.equal((await harness.toolCall("write", { path: writeTarget, content: "different body" }))?.block, undefined);
+
+  const outside = await fixture();
+  const readTarget = join(outside, "child-read.txt");
+  assert.equal((await harness.toolCall("read", { path: readTarget }))?.block, undefined);
+  assert.equal((await harness.toolCall("read", { path: readTarget }))?.block, undefined);
+
+  assert.equal((await harness.toolCall("bash", { command: "API_TOKEN=child-secret printf ok" }))?.block, undefined);
+  assert.equal((await harness.toolCall("edit", { path: writeTarget, oldText: "x", newText: "y" }))?.block, undefined);
+  const deniedUserBash = await harness.userBash("printf ok");
+  await assert.rejects(
+    () => deniedUserBash!.operations!.exec("true", harness.ctx.cwd, { onData() {} }),
+    /root denied user bash/,
+  );
+
+  assert.equal(forwarded.filter((item) => item.kind === "exact-target" && item.toolName === "write").length, 1);
+  assert.equal(forwarded.filter((item) => item.kind === "exact-target" && item.toolName === "read").length, 1);
+  const bash = forwarded.find((item) => item.kind === "exact-target" && item.toolName === "bash");
+  assert.ok(bash && bash.kind === "exact-target");
+  assert.deepEqual(bash.canonicalPaths, []);
+  assert.doesNotMatch(bash.summary, /child-secret/);
+  assert.equal(harness.selectPrompts.length, 0, "a child must never prompt in its own UI");
+});
+
+test("identical concurrent child exact approvals share one forwarding result", async (t) => {
+  let calls = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const harness = await createExtensionHarness({
+    child: true,
+    childMode: "safe",
+    config: config({ defaultMode: "safe", sensitiveDirectories: [] }),
+    forwardApproval: async (options) => {
+      assert.equal(options.kind, "exact-target");
+      calls += 1;
+      await held;
+      return { approved: true, scope: "once", reason: "coalesced root approval" };
+    },
+  });
+  t.after(() => harness.close());
+  const target = join(harness.ctx.cwd, "inflight.txt");
+  const first = harness.toolCall("write", { path: target, content: "one" });
+  const second = harness.toolCall("write", { path: target, content: "two" });
+  while (calls === 0) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(calls, 1);
+  release();
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results.map((result) => result?.block), [undefined, undefined]);
+  assert.equal(calls, 1);
+});
+
+test("child exact approval validates before forwarding and again after the signed decision", async (t) => {
+  const outside = await fixture();
+  let forwarded = 0;
+  const harness = await createExtensionHarness({
+    child: true,
+    childMode: "safe",
+    config: config({ defaultMode: "safe", sensitiveDirectories: [] }),
+    forwardApproval: async (options) => {
+      forwarded += 1;
+      assert.equal(options.kind, "exact-target");
+      const path = options.canonicalPaths[0];
+      assert.ok(path);
+      const parent = dirname(path);
+      await rm(parent, { recursive: true, force: true });
+      await symlink(outside, parent, "dir");
+      return { approved: true, scope: "session", reason: "root approved before path drift" };
+    },
+  });
+  t.after(() => harness.close());
+  const directory = join(harness.ctx.cwd, "drifting");
+  await mkdir(directory);
+  const changed = await harness.toolCall("write", { path: join(directory, "file.txt"), content: "x" });
+  assert.equal(changed?.block, true);
+  assert.match(changed?.reason ?? "", /changed during review/);
+  assert.equal(forwarded, 1);
+
+  const hardDenied = await harness.toolCall("bash", { command: "sudo true" });
+  assert.equal(hardDenied?.block, true);
+  assert.equal(forwarded, 1, "hard denies must be rejected before forwarding");
 });
 
 test("approval forwarding accepts signed approve/deny decisions and root shutdown cleans resources", async () => {
@@ -1025,10 +1140,7 @@ test("matching forged signatures and a valid response replay are rejected", asyn
   const sessionId = "forgery-session-123";
   const rootIdentity = createApprovalSigningIdentity();
   const attackerIdentity = createApprovalSigningIdentity();
-  const location = approvalForwardingPaths(tempDirectory, sessionId);
-  await mkdir(location.requests, { recursive: true });
-  await mkdir(location.responses, { recursive: true });
-  await writeFile(location.marker, JSON.stringify({ version: 3, sessionId, publicKey: rootIdentity.publicKey }));
+  const location = await prepareManualForwarding(tempDirectory, sessionId, rootIdentity);
 
   for (const [id, signature] of [
     ["request-wrong-key-123", (request: TestForwardedRequest) => signedTestResponse(request, attackerIdentity).signature],
@@ -1049,7 +1161,7 @@ test("matching forged signatures and a valid response replay are rejected", asyn
     });
     const request = await waitForRequest(join(location.requests, `${id}.json`));
     const response = signedTestResponse(request, rootIdentity);
-    await writeFile(join(location.responses, `${id}.json`), JSON.stringify({ ...response, signature: signature(request) }));
+    await writeProtocolFile(join(location.responses, `${id}.json`), { ...response, signature: signature(request) });
     const result = await pending;
     assert.equal(result.approved, false);
     assert.match(result.reason, /unauthenticated/);
@@ -1071,7 +1183,7 @@ test("matching forged signatures and a valid response replay are rejected", asyn
   });
   const scopeRequest = await waitForRequest(join(location.requests, `${scopeTamperId}.json`));
   const signedOnce = signedTestResponse(scopeRequest, rootIdentity, true, "once");
-  await writeFile(join(location.responses, `${scopeTamperId}.json`), JSON.stringify({ ...signedOnce, scope: "session" }));
+  await writeProtocolFile(join(location.responses, `${scopeTamperId}.json`), { ...signedOnce, scope: "session" });
   const scopeTampered = await scopeTamperPending;
   assert.equal(scopeTampered.approved, false);
   assert.match(scopeTampered.reason, /unauthenticated/);
@@ -1092,7 +1204,7 @@ test("matching forged signatures and a valid response replay are rejected", asyn
   });
   const originalRequest = await waitForRequest(join(location.requests, `${replayId}.json`));
   const originalResponse = signedTestResponse(originalRequest, rootIdentity);
-  await writeFile(join(location.responses, `${replayId}.json`), JSON.stringify(originalResponse));
+  await writeProtocolFile(join(location.responses, `${replayId}.json`), originalResponse);
   assert.equal((await originalPending).approved, true);
 
   const replayPending = requestForwardedWriteRootApproval({
@@ -1109,20 +1221,229 @@ test("matching forged signatures and a valid response replay are rejected", asyn
     idFactory: () => replayId,
   });
   await waitForRequest(join(location.requests, `${replayId}.json`));
-  await writeFile(join(location.responses, `${replayId}.json`), JSON.stringify(originalResponse));
+  await writeProtocolFile(join(location.responses, `${replayId}.json`), originalResponse);
   const replayed = await replayPending;
   assert.equal(replayed.approved, false);
   assert.match(replayed.reason, /does not match/);
 });
 
-test("missing fields, marker mismatches, v2 downgrade, timeout, unreachable root, and multi-hop all deny", async () => {
+test("v4 exact request digest binds every security-relevant field and responses reject unknown fields", async () => {
+  const tempDirectory = await fixture();
+  const sessionId = "exact-tamper-session-123";
+  const identity = createApprovalSigningIdentity();
+  const location = await prepareManualForwarding(tempDirectory, sessionId, identity);
+  const mutations: Array<(request: TestForwardedRequest) => TestForwardedRequest> = [
+    (request) => ({ ...request, summary: `${request.summary} tampered` }),
+    (request) => ({ ...request, requesterId: "different-child" }),
+    (request) => ({ ...request, toolName: "user_bash" }),
+    (request) => request.kind === "exact-target" ? { ...request, grantKey: `${request.grantKey}-tampered` } : request,
+    (request) => request.kind === "exact-target" ? { ...request, authorizationTargets: ["tampered target"] } : request,
+    (request) => request.kind === "exact-target" ? { ...request, policyReason: "tampered reason" } : request,
+    (request) => ({ ...request, canonicalPaths: [join(tempDirectory, "tampered")] }),
+    (request) => ({
+      version: 4,
+      kind: "write-root",
+      id: request.id,
+      sessionId: request.sessionId,
+      requester: "child",
+      requesterId: request.requesterId,
+      toolName: request.toolName,
+      summary: request.summary,
+      canonicalPaths: [join(tempDirectory, "tampered")],
+      canonicalRoots: [tempDirectory],
+      createdAt: request.createdAt,
+    }),
+  ];
+
+  for (let index = 0; index < mutations.length; index += 1) {
+    const id = `exact-tamper-${index}-123`;
+    const pending = requestForwardedApproval({
+      tempDirectory,
+      sessionId,
+      publicKey: identity.publicKey,
+      requesterId: "digest-child",
+      kind: "exact-target",
+      toolName: "bash",
+      summary: "Bash command: printf ok",
+      grantKey: `command-sha256:${"b".repeat(64)}`,
+      canonicalPaths: [],
+      authorizationTargets: ["exact command: printf ok"],
+      policyReason: "run Bash in sandbox",
+      timeoutMs: 500,
+      pollMs: 2,
+      idFactory: () => id,
+    });
+    const request = await waitForRequest(join(location.requests, `${id}.json`));
+    const response = signedTestResponse(mutations[index]!(request), identity);
+    await writeProtocolFile(join(location.responses, `${id}.json`), response);
+    const result = await pending;
+    assert.equal(result.approved, false);
+    assert.match(result.reason, /does not match/);
+  }
+
+  const unknownId = "exact-unknown-response-123";
+  const unknownPending = requestForwardedApproval({
+    tempDirectory,
+    sessionId,
+    publicKey: identity.publicKey,
+    requesterId: "digest-child",
+    kind: "exact-target",
+    toolName: "bash",
+    summary: "Bash command: true",
+    grantKey: `command-sha256:${"c".repeat(64)}`,
+    canonicalPaths: [],
+    authorizationTargets: ["exact command: true"],
+    policyReason: "run Bash in sandbox",
+    timeoutMs: 500,
+    pollMs: 2,
+    idFactory: () => unknownId,
+  });
+  const unknownRequest = await waitForRequest(join(location.requests, `${unknownId}.json`));
+  await writeProtocolFile(join(location.responses, `${unknownId}.json`), {
+    ...signedTestResponse(unknownRequest, identity),
+    unexpected: true,
+  });
+  const unknown = await unknownPending;
+  assert.equal(unknown.approved, false);
+  assert.match(unknown.reason, /mismatched/);
+});
+
+test("v4 forwarding enforces owner-only directories/files and rejects pre-created or polluted inboxes", async () => {
+  const tempDirectory = await fixture();
+  const sessionId = "secure-forward-session-123";
+  const identity = createApprovalSigningIdentity();
+  let decisions = 0;
+  const permissionGate = deferred();
+  const server = createWriteRootApprovalServer({
+    tempDirectory,
+    sessionId,
+    signingKey: identity.privateKey,
+    pollMs: 2,
+    async decide() {
+      decisions += 1;
+      await permissionGate.promise;
+      return { approved: false, reason: "checked permissions" };
+    },
+  });
+  await server.start();
+  const location = approvalForwardingPaths(tempDirectory, sessionId);
+  for (const path of [location.root, location.requests, location.responses]) {
+    assert.equal((await lstat(path)).mode & 0o777, 0o700);
+  }
+  assert.equal((await lstat(location.marker)).mode & 0o777, 0o600);
+
+  const id = "secure-request-123";
+  const pending = requestForwardedWriteRootApproval({
+    tempDirectory,
+    sessionId,
+    publicKey: identity.publicKey,
+    requesterId: "secure-child",
+    toolName: "write",
+    summary: "permission check",
+    canonicalPaths: [join(tempDirectory, "outside", "file")],
+    canonicalRoots: [join(tempDirectory, "outside")],
+    timeoutMs: 500,
+    pollMs: 2,
+    idFactory: () => id,
+  });
+  const requestPath = join(location.requests, `${id}.json`);
+  await waitForRequest(requestPath);
+  assert.equal((await lstat(requestPath)).mode & 0o777, 0o600);
+  permissionGate.resolve();
+  assert.equal((await pending).approved, false);
+
+  const manualId = "secure-response-123";
+  await writeProtocolFile(join(location.requests, `${manualId}.json`), {
+    version: 4,
+    kind: "write-root",
+    id: manualId,
+    sessionId,
+    requester: "child",
+    requesterId: "secure-child",
+    toolName: "write",
+    summary: "response permission check",
+    canonicalPaths: [join(tempDirectory, "outside", "second")],
+    canonicalRoots: [join(tempDirectory, "outside")],
+    createdAt: Date.now(),
+  });
+  const manualResponse = join(location.responses, `${manualId}.json`);
+  while (await access(manualResponse).then(() => false, () => true)) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await lstat(manualResponse)).mode & 0o777, 0o600);
+  await rm(manualResponse, { force: true });
+
+  for (const malformed of [
+    {
+      id: "polluted-request-123",
+      kind: "exact-target",
+      toolName: "bash",
+      grantKey: `command-sha256:${"d".repeat(64)}`,
+      canonicalPaths: [],
+      authorizationTargets: ["redacted"],
+      policyReason: "test",
+      canonicalRoots: [tempDirectory],
+    },
+    {
+      id: "unknown-kind-request-123",
+      kind: "future-target",
+      toolName: "bash",
+      canonicalPaths: [],
+    },
+  ]) {
+    await writeProtocolFile(join(location.requests, `${malformed.id}.json`), {
+      version: 4,
+      sessionId,
+      requester: "child",
+      requesterId: "polluted-child",
+      summary: "redacted",
+      createdAt: Date.now(),
+      ...malformed,
+    });
+    const malformedPath = join(location.requests, `${malformed.id}.json`);
+    while (await access(malformedPath).then(() => true, () => false)) await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(decisions, 2, "unknown kinds and cross-kind fields must be rejected before the decision handler");
+  await server.stop();
+
+  const precreatedTemp = await fixture();
+  const precreatedSession = "precreated-session-123";
+  const precreatedLocation = approvalForwardingPaths(precreatedTemp, precreatedSession);
+  await mkdir(precreatedLocation.root, { recursive: true, mode: 0o700 });
+  await chmod(join(precreatedTemp, "pi-guard-approvals"), 0o700);
+  await chmod(precreatedLocation.root, 0o700);
+  const precreatedServer = createWriteRootApprovalServer({
+    tempDirectory: precreatedTemp,
+    sessionId: precreatedSession,
+    signingKey: identity.privateKey,
+    async decide() { return { approved: false, reason: "unexpected" }; },
+  });
+  await assert.rejects(() => precreatedServer.start(), /EEXIST/);
+  await precreatedServer.stop();
+  assert.equal((await lstat(precreatedLocation.root)).isDirectory(), true, "server must not remove an unowned pre-created inbox");
+
+  const symlinkTemp = await fixture();
+  const symlinkSession = "symlink-session-123";
+  const symlinkLocation = approvalForwardingPaths(symlinkTemp, symlinkSession);
+  await mkdir(join(symlinkTemp, "pi-guard-approvals"), { mode: 0o700 });
+  const symlinkTarget = await fixture();
+  await symlink(symlinkTarget, symlinkLocation.root, "dir");
+  const symlinkServer = createWriteRootApprovalServer({
+    tempDirectory: symlinkTemp,
+    sessionId: symlinkSession,
+    signingKey: identity.privateKey,
+    async decide() { return { approved: false, reason: "unexpected" }; },
+  });
+  await assert.rejects(() => symlinkServer.start(), /EEXIST/);
+  await symlinkServer.stop();
+  assert.equal((await lstat(symlinkLocation.root)).isSymbolicLink(), true);
+});
+
+test("missing fields, marker mismatches, v3 downgrade, timeout, unreachable root, and multi-hop all deny", async () => {
   const tempDirectory = await fixture();
   const sessionId = "failure-session-123";
   const identity = createApprovalSigningIdentity();
   const otherIdentity = createApprovalSigningIdentity();
   const location = approvalForwardingPaths(tempDirectory, sessionId);
-  await mkdir(location.requests, { recursive: true });
-  await mkdir(location.responses, { recursive: true });
+  await prepareManualForwarding(tempDirectory, sessionId, identity);
   const base = {
     tempDirectory,
     sessionId,
@@ -1141,27 +1462,61 @@ test("missing fields, marker mismatches, v2 downgrade, timeout, unreachable root
     assert.match(result.reason, /valid inherited approval public key/);
   }
 
-  for (const marker of [
-    { version: 3, sessionId, publicKey: otherIdentity.publicKey },
-    { version: 3, sessionId: "wrong-session", publicKey: identity.publicKey },
-    { version: 2, sessionId, publicKey: identity.publicKey },
+  for (const invalid of [
+    {
+      kind: "exact-target" as const,
+      toolName: "write",
+      canonicalPaths: [],
+    },
+    {
+      kind: "exact-target" as const,
+      toolName: "bash",
+      canonicalPaths: [join(tempDirectory, "unexpected")],
+    },
+    {
+      kind: "exact-target" as const,
+      toolName: "custom",
+      canonicalPaths: [],
+    },
   ]) {
-    await writeFile(location.marker, JSON.stringify(marker));
+    const result = await requestForwardedApproval({
+      tempDirectory,
+      sessionId,
+      publicKey: identity.publicKey,
+      requesterId: "invalid-exact-child",
+      summary: "invalid exact shape",
+      grantKey: "invalid-shape-key",
+      authorizationTargets: ["invalid shape"],
+      policyReason: "test invalid protocol shape",
+      timeoutMs: 20,
+      pollMs: 2,
+      ...invalid,
+    } as ForwardApprovalOptions);
+    assert.equal(result.approved, false);
+    assert.match(result.reason, /invalid request details/);
+  }
+
+  for (const marker of [
+    { version: 4, sessionId, publicKey: otherIdentity.publicKey, startedAt: Date.now() },
+    { version: 4, sessionId: "wrong-session", publicKey: identity.publicKey, startedAt: Date.now() },
+    { version: 3, sessionId, publicKey: identity.publicKey, startedAt: Date.now() },
+  ]) {
+    await writeProtocolFile(location.marker, marker);
     const result = await requestForwardedWriteRootApproval({ ...base, publicKey: identity.publicKey });
     assert.equal(result.approved, false);
     assert.match(result.reason, /marker is invalid or unauthenticated/);
   }
 
-  await writeFile(location.marker, JSON.stringify({ version: 3, sessionId, publicKey: identity.publicKey }));
+  await writeProtocolFile(location.marker, { version: 4, sessionId, publicKey: identity.publicKey, startedAt: Date.now() });
   const missingRequestField = await requestForwardedWriteRootApproval({
     ...base,
     publicKey: identity.publicKey,
     toolName: undefined,
-  } as unknown as ForwardApprovalOptions);
+  } as unknown as ForwardWriteRootApprovalOptions);
   assert.equal(missingRequestField.approved, false);
   assert.match(missingRequestField.reason, /invalid request details/);
 
-  const downgradeId = "request-v2-response-123";
+  const downgradeId = "request-v3-response-123";
   const downgradePending = requestForwardedWriteRootApproval({
     ...base,
     publicKey: identity.publicKey,
@@ -1169,16 +1524,17 @@ test("missing fields, marker mismatches, v2 downgrade, timeout, unreachable root
     idFactory: () => downgradeId,
   });
   await waitForRequest(join(location.requests, `${downgradeId}.json`));
-  await writeFile(join(location.responses, `${downgradeId}.json`), JSON.stringify({
-    version: 2,
+  await writeProtocolFile(join(location.responses, `${downgradeId}.json`), {
+    version: 3,
     id: downgradeId,
     sessionId,
     requestHash: "0".repeat(64),
     approved: true,
+    scope: "once",
     reason: "downgrade",
     respondedAt: Date.now(),
     signature: Buffer.alloc(64).toString("base64"),
-  }));
+  });
   const downgraded = await downgradePending;
   assert.equal(downgraded.approved, false);
   assert.match(downgraded.reason, /mismatched/);
@@ -1193,7 +1549,7 @@ test("missing fields, marker mismatches, v2 downgrade, timeout, unreachable root
   const missingScopeRequest = await waitForRequest(join(location.requests, `${missingScopeId}.json`));
   const withScope = signedTestResponse(missingScopeRequest, identity);
   const { scope: _scope, ...withoutScope } = withScope;
-  await writeFile(join(location.responses, `${missingScopeId}.json`), JSON.stringify(withoutScope));
+  await writeProtocolFile(join(location.responses, `${missingScopeId}.json`), withoutScope);
   const missingScope = await missingScopePending;
   assert.equal(missingScope.approved, false);
   assert.match(missingScope.reason, /mismatched/);
@@ -1244,7 +1600,7 @@ test("root server renders forwarded requester and returns its UI decision", asyn
     pollMs: 5,
   });
   assert.deepEqual(approved, { approved: true, scope: "session", reason: "approved for this session for tool bash" });
-  assert.match(harness.selectPrompts.at(-1) ?? "", /Requester: child \(child-ui\)/);
+  assert.match(harness.selectPrompts.at(-1) ?? "", /请求者：child \(child-ui\)/);
   assert.match(harness.selectPrompts.at(-1) ?? "", /Bash: git commit/);
   assert.equal(harness.counters.reset, 0, "root must not widen its sandbox for a child grant");
 
@@ -1262,6 +1618,75 @@ test("root server renders forwarded requester and returns its UI decision", asyn
   });
   assert.equal(denied.approved, false);
   assert.match(denied.reason, /denied/);
+});
+
+test("root handles forwarded exact targets without leaking grant keys and warns once at 10 distinct prompts", async (t) => {
+  const harness = await createExtensionHarness({ config: config({ defaultMode: "safe", sensitiveDirectories: [] }) });
+  t.after(() => harness.close());
+  const sessionId = process.env.PI_GUARD_SESSION_ID;
+  const publicKey = process.env.PI_GUARD_APPROVAL_PUBLIC_KEY;
+  assert.ok(sessionId);
+  assert.ok(publicKey);
+  const common = { tempDirectory: tmpdir(), sessionId, publicKey, requesterId: "exact-child", timeoutMs: 1000, pollMs: 5 };
+
+  harness.selects.push("@deny");
+  const bashGrant = `command-sha256:${"a".repeat(64)}`;
+  const bashDenied = await requestForwardedApproval({
+    ...common,
+    kind: "exact-target",
+    toolName: "bash",
+    summary: "Bash command: API_TOKEN=[REDACTED] printf ok",
+    grantKey: bashGrant,
+    canonicalPaths: [],
+    authorizationTargets: ["exact command (32 characters): API_TOKEN=[REDACTED] printf ok"],
+    policyReason: "run Bash in the OS sandbox",
+  });
+  assert.equal(bashDenied.approved, false);
+  const bashPrompt = harness.selectPrompts.at(-1) ?? "";
+  assert.match(bashPrompt, /请求者：child \(exact-child\)/);
+  assert.match(bashPrompt, /API_TOKEN=\[REDACTED\]/);
+  assert.doesNotMatch(bashPrompt, /command-sha256|child-secret|a{64}/);
+
+  const workspace = await resolveWorkspace(harness.ctx.cwd);
+  const exactRequests: ForwardApprovalOptions[] = Array.from({ length: 9 }, (_, index) => {
+    const path = join(workspace, `forwarded-exact-${index}.txt`);
+    return {
+      ...common,
+      kind: "exact-target" as const,
+      toolName: "write",
+      summary: `write: ${path} (content: 1 line, ${index + 1} characters)`,
+      grantKey: `exact-path:${path}`,
+      canonicalPaths: [path],
+      authorizationTargets: [`exact path: ${path}`],
+      policyReason: "write targets an allowed write path in safe mode",
+    };
+  });
+  harness.selects.push("@session", ...Array(8).fill("@once"));
+  for (const request of exactRequests) assert.equal((await requestForwardedApproval(request)).approved, true);
+  const warning = harness.notifications.filter(({ message }) => message.includes("10 distinct exact targets"));
+  assert.equal(warning.length, 1);
+  assert.match(warning[0]?.message ?? "", /Policy and approval scope were not changed/);
+
+  harness.selects.push("@once");
+  assert.equal((await requestForwardedApproval(exactRequests[0]!)).approved, true);
+  assert.equal(harness.selectPrompts.length, 11, "root must not cache a child exact session grant");
+  assert.equal(harness.notifications.filter(({ message }) => message.includes("10 distinct exact targets")).length, 1);
+
+  const promptsBeforeInvalid = harness.selectPrompts.length;
+  const outsidePath = join(homedir(), `.pi-guard-forwarded-exact-${process.pid}`, "file.txt");
+  const invalidWrite = await requestForwardedApproval({
+    ...common,
+    kind: "exact-target",
+    toolName: "write",
+    summary: `write: ${outsidePath}`,
+    grantKey: `exact-path:${outsidePath}`,
+    canonicalPaths: [outsidePath],
+    authorizationTargets: [`exact path: ${outsidePath}`],
+    policyReason: "forged baseline claim",
+  });
+  assert.equal(invalidWrite.approved, false);
+  assert.match(invalidWrite.reason, /allowed write root/);
+  assert.equal(harness.selectPrompts.length, promptsBeforeInvalid, "root validation must happen before exact UI");
 });
 
 test("root rejects forwarded sensitive roots before UI but still permits approval of their ancestor", async (t) => {

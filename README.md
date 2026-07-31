@@ -47,11 +47,11 @@ canonical `writableDirectories` 若包含 filesystem root、home 目录或 home 
 
 整个会话授权只保存在当前进程内存中，cache key 是 `(toolName, canonical root)`。后续请求必须是同一工具，并且本次全部 roots 都被该工具的 session grants 覆盖，才会免提示；例如 `write` 的 `/outside/**` grant 不会授权 `edit`、`bash` 或 `user_bash`。单次授权不写 cache，下一次相同请求仍会询问。两种批准都不会写入 `pi-guard.json`、不会加入共享 `allowedWriteRoots`，也不会触发全局 sandbox `reset()` / `initialize()`。敏感路径、hard deny 与 `denyCommands` 在审批前决定，任何授权 scope 都不能覆盖。
 
-`safe` 的普通确认同样提供且只提供 **单次授权**、**整个会话授权**和**拒绝**。普通 session grants 使用与 write-root grants 分离的内存 cache：Bash 按工具名与完整原命令的 SHA-256 精确匹配，`bash` 和 `user_bash` 互不复用；workspace 外 `read` 按 canonical exact path；root 内 `write` / `edit` 按工具名与 canonical exact path，正文变化不会扩大或缩小该路径授权。提示显示 requester、工具、受限长度的操作摘要和授权 target；write/edit 只显示行数、字符数等统计，Bash 会对常见 secret-like 参数做尽力脱敏。取消、提示异常或无 UI 均 fail closed。
+`safe` 的普通确认同样提供且只提供 **单次授权**、**整个会话授权**和**拒绝**。普通 session grants 使用与 write-root grants 分离的内存 cache：Bash 按工具名与完整原命令的 SHA-256 精确匹配，`bash` 和 `user_bash` 互不复用；workspace 外 `read` 按 canonical exact path；root 内 `write` / `edit` 按工具名与 canonical exact path，正文变化不会扩大或缩小该路径授权。提示显示 requester、工具、受限长度的操作摘要和授权 target；write/edit 只显示行数、字符数等统计，Bash 会对常见 secret-like 参数做尽力脱敏。root 本地取消、提示异常或无 UI 均 fail closed；一跳 child 即使自身有 UI 也不会本地提示，而是使用下文的签名转发，root 不可达或协议失败同样拒绝。
 
 ## 模式与热切换
 
-- **safe**：普通 `bash` / `write` / `edit` 以及 workspace 外 `read` 使用上述 exact-target once/session/deny 授权；无 UI 时阻断。若 Bash AST 中**每一个** effective command 都在 `allowCommands` 中，则只跳过这次普通授权。hard deny、用户 deny、敏感读写和 canonical 写边界仍执行；“越出 baseline write roots 的非敏感写入”使用独立的 write-root once/session/deny 审批，Bash 仍在 OS sandbox 中运行。
+- **safe**：普通 `bash` / `write` / `edit` 以及 workspace 外 `read` 使用上述 exact-target once/session/deny 授权；root 本地无 UI 时阻断，一跳 child 则必须转发给可用的交互 root。若 Bash AST 中**每一个** effective command 都在 `allowCommands` 中，则只跳过这次普通授权。hard deny、用户 deny、敏感读写和 canonical 写边界仍执行；“越出 baseline write roots 的非敏感写入”使用独立的 write-root once/session/deny 审批，Bash 仍在 OS sandbox 中运行。
 - **full-auto**：root 内普通操作免确认；`denyCommands`、hard deny、敏感读写和 canonical 写边界仍执行；可审批的越界写仍要求 root 用户确认，Bash 在 OS sandbox 中运行。`allowCommands` 在此模式无效。
 - **yolo**：关闭审批、pi-guard policy、hard deny 和 sandbox，使用本地 Bash 与 unrestricted tools。状态栏会持续显示醒目警告。
 
@@ -131,7 +131,11 @@ Command entry 按 AST 中 effective command 的**basename 精确、大小写敏�
 
 `PI_SUBAGENT_CHILD=1` 时 extension 只接受继承的 `PI_GUARD_MODE` / `PI_GUARD_SESSION_ID`，忽略 child flags/default。child 不能热切换 mode，也不能用 settings 修改 policy；必须从 root 操作。
 
-越界写审批只支持一跳 `child → root`。v3 协议的 request 与 request hash 绑定 `toolName`、`summary`、`canonicalPaths`、`canonicalRoots`；root 的 Ed25519 signed response 同时绑定批准 scope（`once` 或 `session`）。旧版本、缺字段、scope 篡改、伪造、响应重放、root 不可达、超时、协议/IO 错误或嵌套 child 都 fail closed。forwarded session grant 只记录在发起请求的 child 会话，并仍按工具/root 隔离；root 不新增全树或自身 scope。双方 shutdown 都清理自身协议资源，root shutdown 同时移除该 session inbox。
+一跳 `child → root` 使用统一的 **v4** 签名审批协议转发 `write-root` 与 safe 普通 `exact-target`。request 是严格 discriminated union；全部公共字段与类型字段都进入 request digest，root 的 Ed25519 signed response 同时绑定 request hash 和批准 scope（`once` 或 `session`）。未知字段、跨 kind 字段、旧版本、缺字段、scope 篡改、伪造、响应重放、marker mismatch、root 不可达、超时、协议/IO 错误或嵌套 child 都 fail closed。协议 session 目录要求当前用户拥有的真实 `0700` 目录，请求、响应和 ready marker 使用原子 `0600` 文件；预创建或符号链接异常拒绝启动/转发。
+
+child 在 exact 转发前执行完整本地 policy 与 canonical/sensitive validation，验签批准后再次验证，只有发起 child 会把 `session` scope 写入自身 `(toolName, grantKey)` 内存 cache；root 不记录 child exact grant，`once` 不缓存。相同 child/tool/grantKey 的并发请求合并成一次 root prompt，但各调用仍独立执行；不同 target 不批量授权。同一 child 达到第 10 个不同 forwarded exact prompt 时，root 只警告一次，绝不会自动切换 mode 或扩大 scope。
+
+Bash 的完整原命令仅在 child 本地用于 SHA-256 grant key；转发与 root UI 只携带 policy 生成的脱敏、截断 summary/authorization targets，内部 hash 不显示在 prompt、status 或普通日志。regex 脱敏是 best-effort：需要精确人工审查的高风险 Bash 应保持命令简短，稳定的常用安全命令优先加入 `allowCommands`。forwarded write-root session grant 同样只记录在发起 child，并按工具/root 隔离；双方 shutdown 都清理自身协议资源，root shutdown 同时移除该 session inbox。本阶段不提供 spawn-time preauthorization。
 
 linked Git worktree 启动时通过读取 `.git` 与 `commondir` 文件（不执行 shell）识别 workspace 外的 common metadata root。`commit`、`merge`、`rebase`、`cherry-pick`、`revert`、`reset`、`checkout`、`switch`、`add`、`rm`、`mv`、`stash`、`branch`、`tag`、`clean`、`apply`、`am` 等写类 Git 子命令会在执行前审批该 root；`status`、`diff`、`log` 等普通只读子命令不会因此无条件弹窗。未可靠分类的实际写入仍由 OS sandbox 拒绝。
 

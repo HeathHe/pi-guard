@@ -1,8 +1,9 @@
 import { sep } from "node:path";
 import { createBashTool, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  createWriteRootApprovalServer,
-  requestForwardedWriteRootApproval,
+  createApprovalServer,
+  requestForwardedApproval,
+  type ApprovalRequest,
   type ApprovalServer,
   type ApprovalServerOptions,
   type ForwardApprovalOptions,
@@ -41,6 +42,9 @@ interface State {
   sessionExactGrants: Map<string, Map<string, string[]>>;
   sessionWriteRootGrants: Map<string, Set<string>>;
   pendingBashWriteRoots: Map<string, string[]>;
+  inflightExactApprovals: Map<string, Promise<WriteRootApprovalResult>>;
+  forwardedExactTargets: Map<string, Set<string>>;
+  forwardedExactWarnings: Set<string>;
   approvalServer?: ApprovalServer;
   session?: GuardSession;
   ready: boolean;
@@ -55,6 +59,9 @@ const initialState = (): State => ({
   sessionExactGrants: new Map(),
   sessionWriteRootGrants: new Map(),
   pendingBashWriteRoots: new Map(),
+  inflightExactApprovals: new Map(),
+  forwardedExactTargets: new Map(),
+  forwardedExactWarnings: new Set(),
   ready: false,
 });
 
@@ -80,8 +87,8 @@ const defaultDependencies: GuardDependencies = {
   resolveWorkspace,
   preparePaths: (workspace, config) => prepareGuardPaths(workspace, config.sensitiveDirectories, config.writableDirectories),
   detectExternalGitMetadataRoot,
-  createApprovalServer: createWriteRootApprovalServer,
-  requestForwardedApproval: requestForwardedWriteRootApproval,
+  createApprovalServer,
+  requestForwardedApproval,
   initializeParser: initializeBashParser,
   initializeSandbox,
   updateSandboxNetwork,
@@ -92,6 +99,17 @@ const defaultDependencies: GuardDependencies = {
 
 function truncateForUi(value: string, limit = 4096): string {
   return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 20))}… [${value.length} chars]`;
+}
+
+function describeToolUse(toolName: string): string {
+  switch (toolName) {
+    case "bash": return "执行 Bash 命令";
+    case "user_bash": return "执行用户输入的 Bash 命令";
+    case "read": return "读取文件";
+    case "write": return "写入文件";
+    case "edit": return "编辑文件";
+    default: return "执行需要额外写入权限的操作";
+  }
 }
 
 function arraysEqual(left: string[], right: string[]): boolean {
@@ -196,7 +214,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
     function beginApprovalTransition(ctx: ExtensionContext): boolean {
       if (!state.ready || state.mode === "yolo") return false;
       state.ready = false;
-      state.error = "transitioning write-root approval";
+      state.error = "transitioning approval";
       setStatus(ctx);
       return true;
     }
@@ -243,7 +261,21 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
 
     async function validateExactApproval(approval: ExactApproval): Promise<void> {
       if (!state.paths) throw new Error("approval paths are not initialized");
-      if (approval.canonicalPaths.length > 16) throw new Error("tool approval exceeds the 16-path validation limit");
+      if (!approval.toolName || approval.toolName.length > 256 || !approval.grantKey || approval.grantKey.length > 256
+        || !approval.summary || approval.summary.length > 4096 || !approval.policyReason || approval.policyReason.length > 4096) {
+        throw new Error("tool approval metadata is incomplete or out of bounds");
+      }
+      if (approval.authorizationTargets.length === 0 || approval.authorizationTargets.length > 16
+        || approval.authorizationTargets.some((target) => !target || target.length > 2048)) {
+        throw new Error("tool approval exceeds the 16-target disclosure limit");
+      }
+      if (approval.toolName === "bash" || approval.toolName === "user_bash") {
+        if (approval.canonicalPaths.length !== 0) throw new Error("Bash exact approval must not contain canonical paths");
+      } else if (approval.toolName === "read" || approval.toolName === "write" || approval.toolName === "edit") {
+        if (approval.canonicalPaths.length !== 1) throw new Error(`${approval.toolName} exact approval requires exactly one canonical path`);
+      } else {
+        throw new Error(`unsupported exact approval tool: ${approval.toolName}`);
+      }
       for (const path of approval.canonicalPaths) {
         const canonical = await canonicalizePath(path, state.workspace);
         if (canonical !== path) throw new Error(`approval path changed during review: ${path} -> ${canonical}`);
@@ -256,34 +288,27 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       }
     }
 
-    async function promptExactApproval(approval: ExactApproval, reason: string, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
+    async function promptExactApproval(approval: ExactApproval, requester: string, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
       if (!ctx.hasUI) return { approved: false, reason: "tool approval requires an interactive UI" };
-      if (!approval.toolName || !approval.grantKey || approval.authorizationTargets.length === 0) {
-        return { approved: false, reason: "tool approval metadata is incomplete" };
-      }
-      if (approval.authorizationTargets.length > 16) {
-        return { approved: false, reason: "tool approval exceeds the 16-target disclosure limit" };
-      }
-      const requester = state.session?.child ? `child (${state.session.requesterId})` : "root";
       const summary = truncateForUi(approval.summary);
       const targets = approval.authorizationTargets.map((target) => truncateForUi(target, 2048));
       const targetBlock = targets.map((target) => `- ${target}`).join("\n");
       const message = [
-        `Requester: ${requester}`,
-        `Tool: ${approval.toolName}`,
-        `Operation summary: ${summary}`,
-        `Policy reason: ${truncateForUi(reason, 2048)}`,
-        "Authorization target(s):",
+        "pi-guard 需要确认工具授权",
+        `请求者：${requester}`,
+        `使用工具：${approval.toolName}（${describeToolUse(approval.toolName)}）`,
+        `具体操作：${summary}`,
+        `触发原因：${truncateForUi(approval.policyReason, 4096)}`,
+        "授权目标：",
         targetBlock,
-        "单次授权仅用于当前调用；整个会话授权仅复用同一工具的上述 exact target，不会放开该工具的其他操作。",
+        "说明：允许一次只用于当前调用；本会话允许相同目标只复用同一工具的上述目标，不会放开其他操作。",
       ].join("\n");
-      const optionTargets = truncateForUi(targetBlock, 2048);
-      const onceOption = `单次授权：仅允许当前调用由工具 ${approval.toolName} 操作\n${optionTargets}`;
-      const sessionOption = `整个会话授权：本会话仅允许工具 ${approval.toolName} 重复相同 exact target\n${optionTargets}`;
+      const onceOption = "允许一次";
+      const sessionOption = "本会话允许相同目标";
       const denyOption = "拒绝";
       try {
         const selected = await ctx.ui.select(
-          `pi-guard 工具授权 (${requester})\n${message}`,
+          message,
           [onceOption, sessionOption, denyOption],
         );
         if (selected === onceOption) return { approved: true, scope: "once", reason: "approved once for the current tool call by root user" };
@@ -305,21 +330,21 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       const requester = request.requester === "root" ? "root" : `child (${request.requesterId})`;
       const rootPatterns = details.roots.map(authorizationRootPattern);
       const message = [
-        `Requester: ${requester}`,
-        `Tool: ${request.toolName}`,
-        `Operation summary: ${truncateForUi(request.summary)}`,
-        "Detected canonical path(s):",
+        "pi-guard 需要确认越界写入授权",
+        `请求者：${requester}`,
+        `使用工具：${request.toolName}（${describeToolUse(request.toolName)}）`,
+        `具体操作：${truncateForUi(request.summary)}`,
+        "涉及路径：",
         ...details.paths.map((path) => `- ${path}`),
-        "Authorization root pattern(s):",
+        "授权范围：",
         ...rootPatterns.map((pattern) => `- ${pattern}`),
-        "单次授权仅用于当前调用；整个会话授权按工具名和上述 root pattern 缓存在内存中。",
+        "说明：允许一次只用于当前调用；本会话允许此写入范围会按工具和上述范围保存在内存中。",
       ].join("\n");
-      const patterns = rootPatterns.map((pattern) => `- ${pattern}`).join("\n");
-      const onceOption = `单次授权：仅允许当前调用由工具 ${request.toolName} 写入\n${patterns}`;
-      const sessionOption = `整个会话授权：本会话允许工具 ${request.toolName} 写入\n${patterns}`;
+      const onceOption = "允许一次";
+      const sessionOption = "本会话允许此写入范围";
       const denyOption = "拒绝";
       const selected = await ctx.ui.select(
-        `pi-guard 越界写入审批 (${requester})\n${message}`,
+        message,
         [onceOption, sessionOption, denyOption],
       );
       if (selected === onceOption) return { approved: true, scope: "once", reason: "approved once for the current tool call by root user" };
@@ -327,13 +352,43 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       return { approved: false, reason: selected === denyOption ? "root user denied write-root approval" : "write-root approval was cancelled and denied" };
     }
 
-    async function authorizeForwardedRequest(request: WriteRootApprovalRequest, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
+    async function authorizeForwardedRequest(request: ApprovalRequest, ctx: ExtensionContext): Promise<WriteRootApprovalResult> {
       if (!beginApprovalTransition(ctx)) return { approved: false, reason: `root pi-guard is unavailable: ${state.error ?? state.mode}` };
       return serialize(async () => {
         try {
-          return await promptWriteRootApproval(request, ctx);
+          if (request.kind === "write-root") return await promptWriteRootApproval(request, ctx);
+          const approval: ExactApproval = {
+            toolName: request.toolName,
+            grantKey: request.grantKey,
+            canonicalPaths: [...request.canonicalPaths],
+            summary: request.summary,
+            authorizationTargets: [...request.authorizationTargets],
+            policyReason: request.policyReason,
+          };
+          try {
+            await validateExactApproval(approval);
+          } catch (error) {
+            return { approved: false, reason: `forwarded exact approval failed canonical validation: ${error instanceof Error ? error.message : String(error)}` };
+          }
+          let targets = state.forwardedExactTargets.get(request.requesterId);
+          if (!targets) {
+            targets = new Set();
+            state.forwardedExactTargets.set(request.requesterId, targets);
+          }
+          const targetKey = JSON.stringify([request.toolName, request.grantKey]);
+          if (!targets.has(targetKey)) {
+            targets.add(targetKey);
+            if (targets.size === 10 && !state.forwardedExactWarnings.has(request.requesterId)) {
+              state.forwardedExactWarnings.add(request.requesterId);
+              ctx.ui.notify(
+                `pi-guard approval volume warning: child (${request.requesterId}) has requested 10 distinct exact targets. Prefer configuring allowCommands for routine safe commands, or reassess whether this child is suitable for full-auto. Policy and approval scope were not changed.`,
+                "warning",
+              );
+            }
+          }
+          return await promptExactApproval(approval, `child (${request.requesterId})`, ctx);
         } finally {
-          if (state.error === "transitioning write-root approval") finishApprovalTransition(ctx);
+          if (state.error === "transitioning approval") finishApprovalTransition(ctx);
         }
       });
     }
@@ -360,6 +415,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
             return { approved: false, reason: "child approval forwarding is limited to one direct child-to-root hop" };
           }
           approval = await dependencies.requestForwardedApproval({
+            kind: "write-root",
             tempDirectory: state.paths.tempDirectory,
             sessionId: state.session.sessionId,
             publicKey: state.session.approvalPublicKey,
@@ -371,6 +427,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
           });
         } else {
           approval = await promptWriteRootApproval({
+            kind: "write-root",
             requester: "root",
             requesterId: state.session.requesterId,
             toolName: decision.approval.toolName,
@@ -418,7 +475,41 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         if (exactGrantFor(state, decision.approval)) {
           return { approved: true, scope: "session", reason: `covered by the in-memory exact session grant for tool ${decision.approval.toolName}` };
         }
-        const result = await promptExactApproval(decision.approval, decision.reason, ctx);
+        let result: WriteRootApprovalResult;
+        if (state.session?.child) {
+          if (!state.session.canForwardApprovals || !state.paths) {
+            return { approved: false, reason: "child exact approval forwarding is limited to one direct child-to-root hop" };
+          }
+          const inflightKey = JSON.stringify([state.session.requesterId, decision.approval.toolName, decision.approval.grantKey]);
+          let inflight = state.inflightExactApprovals.get(inflightKey);
+          if (!inflight) {
+            const request: ForwardApprovalOptions = {
+              kind: "exact-target",
+              tempDirectory: state.paths.tempDirectory,
+              sessionId: state.session.sessionId,
+              publicKey: state.session.approvalPublicKey,
+              requesterId: state.session.requesterId,
+              toolName: decision.approval.toolName,
+              summary: decision.approval.summary,
+              grantKey: decision.approval.grantKey,
+              canonicalPaths: [...decision.approval.canonicalPaths],
+              authorizationTargets: [...decision.approval.authorizationTargets],
+              policyReason: decision.approval.policyReason,
+            };
+            inflight = dependencies.requestForwardedApproval(request);
+            state.inflightExactApprovals.set(inflightKey, inflight);
+            void inflight.finally(() => {
+              if (state.inflightExactApprovals.get(inflightKey) === inflight) state.inflightExactApprovals.delete(inflightKey);
+            }).catch(() => undefined);
+          }
+          try {
+            result = await inflight;
+          } catch (error) {
+            return { approved: false, reason: `forwarded exact approval failed closed: ${error instanceof Error ? error.message : String(error)}` };
+          }
+        } else {
+          result = await promptExactApproval(decision.approval, "root", ctx);
+        }
         if (!result.approved) return result;
         try {
           await validateExactApproval(decision.approval);

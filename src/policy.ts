@@ -18,6 +18,7 @@ export interface ExactApproval {
   canonicalPaths: string[];
   summary: string;
   authorizationTargets: string[];
+  policyReason: string;
 }
 
 export type PolicyDecision =
@@ -80,6 +81,7 @@ function exactApprovalDecision(
       canonicalPaths,
       summary: truncateForDisplay(summary, SUMMARY_LIMIT),
       authorizationTargets: authorizationTargets.map((target) => truncateForDisplay(target, TARGET_LIMIT)),
+      policyReason: truncateForDisplay(reason, SUMMARY_LIMIT),
     },
   };
 }
