@@ -111,7 +111,7 @@ Bash 必须先由 Tree-sitter Bash grammar 成功解析。每条 guarded Bash �
 
 1. parser 与 built-in AST hard deny；
 2. `denyCommands`；
-3. 明显 mutation/redirect path checks，以及 linked-worktree 写类 Git 子命令的外部 metadata/common-dir 检查；若唯一问题是越出 write roots，则进入 once/session/deny 写根审批；
+3. 明显 mutation/redirect path checks，以及 workspace 位于祖先仓库子目录或 linked worktree 时写类 Git 子命令的外部仓库根/metadata 检查；若唯一问题是越出 write roots，则进入 once/session/deny 写根审批；
 4. 仅在 `safe` 下检查是否所有 effective commands 都属于 `allowCommands`；
 5. safe 普通确认或 full-auto 普通放行。
 
@@ -137,7 +137,7 @@ child 在 exact 转发前执行完整本地 policy 与 canonical/sensitive valid
 
 Bash 的完整原命令仅在 child 本地用于 SHA-256 grant key；转发与 root UI 只携带 policy 生成的脱敏、截断 summary/authorization targets，内部 hash 不显示在 prompt、status 或普通日志。regex 脱敏是 best-effort：需要精确人工审查的高风险 Bash 应保持命令简短，稳定的常用安全命令优先加入 `allowCommands`。forwarded write-root session grant 同样只记录在发起 child，并按工具/root 隔离；双方 shutdown 都清理自身协议资源，root shutdown 同时移除该 session inbox。本阶段不提供 spawn-time preauthorization。
 
-linked Git worktree 启动时通过读取 `.git` 与 `commondir` 文件（不执行 shell）识别 workspace 外的 common metadata root。`commit`、`merge`、`rebase`、`cherry-pick`、`revert`、`reset`、`checkout`、`switch`、`add`、`rm`、`mv`、`stash`、`branch`、`tag`、`clean`、`apply`、`am` 等写类 Git 子命令会在执行前审批该 root；`status`、`diff`、`log` 等普通只读子命令不会因此无条件弹窗。未可靠分类的实际写入仍由 OS sandbox 拒绝。
+Git write root 只在启动时检测一次且不执行 shell：workspace 自身的 `.git` 是目录时无需额外写根；`.git` 是指针文件时读取 `gitdir`/`commondir`，识别 workspace 外的 common metadata root；workspace 没有 `.git` 时则向上查找最近的祖先 `.git`，普通仓库返回 canonical 祖先仓库根，linked worktree 返回 canonical common metadata root。`commit`、`merge`、`rebase`、`cherry-pick`、`revert`、`reset`、`checkout`、`switch`、`add`、`rm`、`mv`、`stash`、`branch`、`tag`、`clean`、`apply`、`am` 等写类 Git 子命令会在执行前审批该 root；选择“本会话允许相同目标”后，该 root 加入本会话的额外写根。`status`、`diff`、`log` 等普通只读子命令不会因此无条件弹窗。祖先回溯遇到异常时按 best-effort 停止；未可靠分类或漏检的实际写入仍由 OS sandbox 拒绝。
 
 Pi 的 ambient extension 可能被显式 `extensions` / `denyExtensions` 配置剥离，pi-guard **不声称保证所有 child 强制加载**。使用 `pi-subagents` 时，应把本包 extension 的绝对路径加入其 `subagentOnlyExtensions`（并确保没有相冲突的 deny 配置），例如：
 

@@ -99,6 +99,7 @@ export interface RuntimePolicy {
   allowCommands: string[];
   denyCommands: string[];
   paths: GuardPaths;
+  /** Canonical ancestor repository root or linked-worktree common metadata directory outside the workspace. */
   externalGitMetadataRoot?: string;
 }
 

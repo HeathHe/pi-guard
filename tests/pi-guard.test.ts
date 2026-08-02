@@ -322,6 +322,76 @@ test("sensitive write destinations remain hard-denied when an ancestor is writab
   assert.equal((await decideTool({ toolName: "write", input: { path: target }, mode: "yolo", cwd: workspace, policy: runtime })).action, "allow");
 });
 
+test("ordinary Git repository roots do not produce an external write root", async () => {
+  const workspace = await fixture();
+  await mkdir(join(workspace, ".git"));
+
+  assert.equal(await detectExternalGitMetadataRoot(workspace), undefined);
+});
+
+test("Git repository subdirectories produce the canonical ancestor repository root", async () => {
+  const container = await fixture();
+  const repository = join(container, "repository");
+  const workspace = join(repository, "src", "nested");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(join(repository, ".git"));
+
+  assert.equal(await detectExternalGitMetadataRoot(workspace), await resolveWorkspace(repository));
+});
+
+test("nested Git repositories use the nearest ancestor repository root", async () => {
+  const container = await fixture();
+  const outerRepository = join(container, "outer");
+  const innerRepository = join(outerRepository, "packages", "inner");
+  const workspace = join(innerRepository, "src");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(join(outerRepository, ".git"));
+  await mkdir(join(innerRepository, ".git"));
+
+  assert.equal(await detectExternalGitMetadataRoot(workspace), await resolveWorkspace(innerRepository));
+});
+
+test("linked worktree subdirectories produce the canonical common metadata root", async () => {
+  const container = await fixture();
+  const worktree = join(container, "linked");
+  const workspace = join(worktree, "src", "nested");
+  const commonRoot = join(container, "main", ".git");
+  const worktreeGitDirectory = join(commonRoot, "worktrees", "linked");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(worktreeGitDirectory, { recursive: true });
+  await writeFile(join(worktree, ".git"), `gitdir: ${worktreeGitDirectory}\n`);
+  await writeFile(join(worktreeGitDirectory, "commondir"), "../..\n");
+
+  assert.equal(await detectExternalGitMetadataRoot(workspace), await resolveWorkspace(commonRoot));
+});
+
+test("directories without Git metadata through the filesystem root have no external write root", async () => {
+  const workspace = join(await fixture(), "not-a-repository", "nested");
+  await mkdir(workspace, { recursive: true });
+
+  assert.equal(await detectExternalGitMetadataRoot(workspace), undefined);
+});
+
+test("ancestor Git repository mutations request that repository root while reads do not", async () => {
+  const container = await fixture();
+  const repository = join(container, "repository");
+  const workspace = join(repository, "src");
+  await mkdir(workspace, { recursive: true });
+  await mkdir(join(repository, ".git"));
+
+  const detected = await detectExternalGitMetadataRoot(workspace);
+  assert.equal(detected, await resolveWorkspace(repository));
+  const paths = await prepareGuardPaths(workspace, [], [], homedir(), join(workspace, ".guard-tmp"));
+  const runtime: RuntimePolicy = { allowCommands: [], denyCommands: [], paths, externalGitMetadataRoot: detected };
+  for (const command of ["git commit -m x", "git add src/index.ts"]) {
+    const decision = await decideBash(command, "full-auto", runtime);
+    assert.equal(decision.action, "approve-write-root", command);
+    if (decision.action === "approve-write-root") assert.deepEqual(decision.approval.canonicalRoots, [detected]);
+  }
+  assert.equal((await decideBash("git status --short", "full-auto", runtime)).action, "allow");
+  assert.equal((await decideBash("git log -1", "full-auto", runtime)).action, "allow");
+});
+
 test("linked worktree Git mutations request the external common metadata root while reads do not", async () => {
   const container = await fixture();
   const workspace = join(container, "linked");

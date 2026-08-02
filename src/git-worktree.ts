@@ -10,27 +10,12 @@ async function readSmallText(path: string, label: string): Promise<string> {
   return readFile(path, "utf8");
 }
 
-/**
- * Detect a linked-worktree/submodule-style .git indirection without invoking Git
- * or an unguarded shell. Returns the canonical common metadata directory only
- * when it lives outside the workspace.
- */
-export async function detectExternalGitMetadataRoot(workspace: string): Promise<string | undefined> {
-  const dotGit = resolve(workspace, ".git");
-  let info;
-  try {
-    info = await stat(dotGit);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (info.isDirectory()) return undefined;
-
+async function resolveExternalPointerRoot(dotGit: string, repositoryDirectory: string, workspace: string): Promise<string | undefined> {
   const pointer = (await readSmallText(dotGit, "Git metadata pointer")).trim();
   if (!pointer.toLowerCase().startsWith(GITDIR_PREFIX)) throw new Error(`invalid Git metadata pointer: ${dotGit}`);
   const rawGitDirectory = pointer.slice(pointer.indexOf(":") + 1).trim();
   if (!rawGitDirectory || rawGitDirectory.includes("\0")) throw new Error(`invalid Git metadata directory in ${dotGit}`);
-  const gitDirectory = await canonicalizePath(rawGitDirectory, workspace);
+  const gitDirectory = await canonicalizePath(rawGitDirectory, repositoryDirectory);
 
   let commonDirectory = gitDirectory;
   const commonPointer = resolve(gitDirectory, "commondir");
@@ -43,4 +28,36 @@ export async function detectExternalGitMetadataRoot(workspace: string): Promise<
   }
 
   return isWithin(commonDirectory, workspace) ? undefined : commonDirectory;
+}
+
+/**
+ * Detect the canonical write root Git needs outside the workspace without
+ * invoking Git or an unguarded shell. This may be an ancestor repository root
+ * or a linked-worktree/submodule common metadata directory.
+ */
+export async function detectExternalGitMetadataRoot(workspace: string): Promise<string | undefined> {
+  const dotGit = resolve(workspace, ".git");
+  let info;
+  try {
+    info = await stat(dotGit);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    let ancestor = dirname(workspace);
+    while (ancestor !== workspace) {
+      const ancestorDotGit = resolve(ancestor, ".git");
+      try {
+        const ancestorInfo = await stat(ancestorDotGit);
+        if (ancestorInfo.isDirectory()) return canonicalizePath(ancestor, workspace);
+        return await resolveExternalPointerRoot(ancestorDotGit, ancestor, workspace);
+      } catch (ancestorError) {
+        if ((ancestorError as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
+      const parent = dirname(ancestor);
+      if (parent === ancestor) return undefined;
+      ancestor = parent;
+    }
+    return undefined;
+  }
+  if (info.isDirectory()) return undefined;
+  return resolveExternalPointerRoot(dotGit, workspace, workspace);
 }
