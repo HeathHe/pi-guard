@@ -22,7 +22,8 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "bin": {
-    "pi-guard": "./bin/pi-guard.mjs"
+    "pi-guard": "./bin/pi-guard.mjs",
+    "pi-guard-child": "./bin/pi-guard-child.mjs"
   },
   "pi": {
     "extensions": [

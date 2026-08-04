@@ -37,6 +37,10 @@ export interface GuardPaths {
   homeDirectory: string;
   tempDirectory: string;
   sensitiveDirectories: string[];
+  readOnlyDirectories: string[];
+  workspaceMetadataDirectories: string[];
+  /** Git roots whose config and hooks remain denied even during scoped metadata approval. */
+  gitProtectionRoots: string[];
   writableDirectories: string[];
   allowedWriteRoots: string[];
 }
@@ -67,11 +71,21 @@ export async function prepareGuardPaths(
   configuredWritableDirectories: string[],
   home = homedir(),
   temporaryDirectory = tmpdir(),
+  configuredReadOnlyDirectories: string[] = [],
+  protectWorkspaceMetadata = true,
 ): Promise<GuardPaths> {
   const canonicalWorkspace = await canonicalizePath(workspace, workspace, home);
   const canonicalHome = await canonicalizePath(home, canonicalWorkspace, home);
   const canonicalTemp = await canonicalizePath(temporaryDirectory, canonicalWorkspace, home);
   const sensitive = await Promise.all(configuredSensitiveDirectories.map((path) => canonicalizePath(path, canonicalWorkspace, home)));
+  const configuredReadOnly = await Promise.all(configuredReadOnlyDirectories.map((path) => canonicalizePath(path, canonicalWorkspace, home)));
+  const workspaceGitMetadata = await canonicalizePath(join(canonicalWorkspace, ".git"), canonicalWorkspace, home);
+  const workspaceMetadataDirectories = protectWorkspaceMetadata
+    ? [
+      workspaceGitMetadata,
+      ...await Promise.all([".agents", ".codex"].map((name) => canonicalizePath(join(canonicalWorkspace, name), canonicalWorkspace, home))),
+    ]
+    : [];
   const writable = await Promise.all(configuredWritableDirectories.map((path) => canonicalizePath(path, canonicalWorkspace, home)));
   const writableDirectories = unique(writable);
   return {
@@ -79,6 +93,9 @@ export async function prepareGuardPaths(
     homeDirectory: canonicalHome,
     tempDirectory: canonicalTemp,
     sensitiveDirectories: unique(sensitive),
+    readOnlyDirectories: unique([...configuredReadOnly, ...workspaceMetadataDirectories]),
+    workspaceMetadataDirectories: unique(workspaceMetadataDirectories),
+    gitProtectionRoots: [workspaceGitMetadata],
     writableDirectories,
     allowedWriteRoots: unique([canonicalWorkspace, canonicalTemp, ...writableDirectories]),
   };

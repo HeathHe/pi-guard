@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, link, lstat, mkdir, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 const DEFAULT_POLL_MS = 50;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_STRING = 4096;
@@ -68,7 +68,19 @@ export interface ExactTargetApprovalRequest extends ApprovalRequestCommon {
   policyReason: string;
 }
 
-export type ApprovalRequest = WriteRootApprovalRequest | ExactTargetApprovalRequest;
+export interface NetworkApprovalRequest extends ApprovalRequestCommon {
+  kind: "network";
+  grantKey: string;
+  protocolClass: "proxy-http" | "local-service" | "raw-direct";
+  hosts: string[];
+  rawTargets: string[];
+  commandDigest: string;
+  policyGeneration: number;
+  authorizationTargets: string[];
+  policyReason: string;
+}
+
+export type ApprovalRequest = WriteRootApprovalRequest | ExactTargetApprovalRequest | NetworkApprovalRequest;
 
 export type ApprovalResult =
   | { approved: true; scope: ApprovalScope; reason: string }
@@ -78,7 +90,7 @@ export type ApprovalResult =
 export type WriteRootApprovalResult = ApprovalResult;
 
 interface ForwardedRequestCommon {
-  version: 4;
+  version: 5;
   id: string;
   sessionId: string;
   requester: "child";
@@ -101,10 +113,22 @@ interface ForwardedExactTargetRequest extends ForwardedRequestCommon {
   policyReason: string;
 }
 
-type ForwardedRequestFile = ForwardedWriteRootRequest | ForwardedExactTargetRequest;
+interface ForwardedNetworkRequest extends ForwardedRequestCommon {
+  kind: "network";
+  grantKey: string;
+  protocolClass: "proxy-http" | "local-service" | "raw-direct";
+  hosts: string[];
+  rawTargets: string[];
+  commandDigest: string;
+  policyGeneration: number;
+  authorizationTargets: string[];
+  policyReason: string;
+}
+
+type ForwardedRequestFile = ForwardedWriteRootRequest | ForwardedExactTargetRequest | ForwardedNetworkRequest;
 
 interface ForwardedResponseFile {
-  version: 4;
+  version: 5;
   id: string;
   sessionId: string;
   requestHash: string;
@@ -132,7 +156,7 @@ function requestDigest(request: ForwardedRequestFile): string {
       request.canonicalRoots,
       request.createdAt,
     ]
-    : [
+    : request.kind === "exact-target" ? [
       request.version,
       request.kind,
       request.id,
@@ -142,6 +166,25 @@ function requestDigest(request: ForwardedRequestFile): string {
       request.toolName,
       request.summary,
       request.grantKey,
+      request.canonicalPaths,
+      request.authorizationTargets,
+      request.policyReason,
+      request.createdAt,
+    ] : [
+      request.version,
+      request.kind,
+      request.id,
+      request.sessionId,
+      request.requester,
+      request.requesterId,
+      request.toolName,
+      request.summary,
+      request.grantKey,
+      request.protocolClass,
+      request.hosts,
+      request.rawTargets,
+      request.commandDigest,
+      request.policyGeneration,
       request.canonicalPaths,
       request.authorizationTargets,
       request.policyReason,
@@ -237,9 +280,28 @@ function parseRequest(value: unknown): ForwardedRequestFile | undefined {
     if (!isBoundedString(item.grantKey, 256) || !isBoundedStrings(item.authorizationTargets, 1, 16, 2048)
       || !isBoundedString(item.policyReason, MAX_STRING)) return undefined;
     if ((item.toolName === "bash" || item.toolName === "user_bash") && !isCanonicalPaths(item.canonicalPaths, 0, 0)) return undefined;
-    if ((item.toolName === "read" || item.toolName === "write" || item.toolName === "edit") && !isCanonicalPaths(item.canonicalPaths, 1, 1)) return undefined;
-    if (!new Set(["bash", "user_bash", "read", "write", "edit"]).has(item.toolName as string)) return undefined;
+    else if ((item.toolName === "write" || item.toolName === "edit") && !isCanonicalPaths(item.canonicalPaths, 1, 1)) return undefined;
+    else if (new Set(["read", "grep", "find", "ls"]).has(item.toolName as string) && !isCanonicalPaths(item.canonicalPaths, 0, 16)) return undefined;
+    else if (!new Set(["bash", "user_bash", "read", "grep", "find", "ls", "write", "edit"]).has(item.toolName as string)
+      && !isCanonicalPaths(item.canonicalPaths, 0, 0)) return undefined;
     return item as unknown as ForwardedExactTargetRequest;
+  }
+  if (item.kind === "network") {
+    if (!hasExactKeys(item, [
+      ...commonRequestKeys,
+      "grantKey", "protocolClass", "hosts", "rawTargets", "commandDigest", "policyGeneration", "authorizationTargets", "policyReason",
+    ])) return undefined;
+    if (!isBoundedString(item.grantKey, 256)
+      || !new Set(["proxy-http", "local-service", "raw-direct"]).has(item.protocolClass as string)
+      || !isBoundedStrings(item.hosts, 0, 32, 253)
+      || !isBoundedStrings(item.rawTargets, 0, 32, 512)
+      || typeof item.commandDigest !== "string" || !/^[a-f0-9]{64}$/.test(item.commandDigest)
+      || typeof item.policyGeneration !== "number" || !Number.isSafeInteger(item.policyGeneration) || item.policyGeneration <= 0
+      || !isBoundedStrings(item.authorizationTargets, 1, 32, 2048)
+      || !isBoundedString(item.policyReason, MAX_STRING)
+      || !isCanonicalPaths(item.canonicalPaths, 0, 0)) return undefined;
+    if (item.protocolClass === "raw-direct" ? item.rawTargets.length === 0 || item.hosts.length !== 0 : item.hosts.length === 0 || item.rawTargets.length !== 0) return undefined;
+    return item as unknown as ForwardedNetworkRequest;
   }
   return undefined;
 }
@@ -260,7 +322,7 @@ function parseResponse(value: unknown, id: string, sessionId: string): Forwarded
 }
 
 interface ReadyMarker {
-  version: 4;
+  version: 5;
   sessionId: string;
   publicKey: string;
   startedAt: number;
@@ -328,9 +390,12 @@ export type ForwardWriteRootApprovalOptions = ForwardTransportOptions
   & Omit<WriteRootApprovalRequest, "requester" | "kind">;
 export type ForwardExactTargetApprovalOptions = ForwardTransportOptions
   & Omit<ExactTargetApprovalRequest, "requester" | "kind">;
+export type ForwardNetworkApprovalOptions = ForwardTransportOptions
+  & Omit<NetworkApprovalRequest, "requester" | "kind">;
 export type ForwardApprovalOptions = ForwardTransportOptions & (
   | ({ kind: "write-root" } & Omit<WriteRootApprovalRequest, "requester" | "kind">)
   | ({ kind: "exact-target" } & Omit<ExactTargetApprovalRequest, "requester" | "kind">)
+  | ({ kind: "network" } & Omit<NetworkApprovalRequest, "requester" | "kind">)
 );
 
 function validateForwardOptions(options: ForwardApprovalOptions): boolean {
@@ -339,14 +404,29 @@ function validateForwardOptions(options: ForwardApprovalOptions): boolean {
   if (options.kind === "write-root") {
     return isCanonicalPaths(options.canonicalPaths, 1, 64) && isCanonicalPaths(options.canonicalRoots, 1, 32);
   }
+  if (options.kind === "network") {
+    if (!isBoundedString(options.grantKey, 256)
+      || !new Set(["proxy-http", "local-service", "raw-direct"]).has(options.protocolClass)
+      || !isBoundedStrings(options.hosts, 0, 32, 253)
+      || !isBoundedStrings(options.rawTargets, 0, 32, 512)
+      || !/^[a-f0-9]{64}$/.test(options.commandDigest)
+      || !Number.isSafeInteger(options.policyGeneration) || options.policyGeneration <= 0
+      || !isBoundedStrings(options.authorizationTargets, 1, 32, 2048)
+      || !isBoundedString(options.policyReason, MAX_STRING)
+      || !isCanonicalPaths(options.canonicalPaths, 0, 0)) return false;
+    return options.protocolClass === "raw-direct"
+      ? options.rawTargets.length > 0 && options.hosts.length === 0
+      : options.hosts.length > 0 && options.rawTargets.length === 0;
+  }
   if (!isBoundedString(options.grantKey, 256) || !isBoundedStrings(options.authorizationTargets, 1, 16, 2048)
     || !isBoundedString(options.policyReason, MAX_STRING)) return false;
   if (options.toolName === "bash" || options.toolName === "user_bash") return isCanonicalPaths(options.canonicalPaths, 0, 0);
-  if (options.toolName === "read" || options.toolName === "write" || options.toolName === "edit") return isCanonicalPaths(options.canonicalPaths, 1, 1);
-  return false;
+  if (options.toolName === "write" || options.toolName === "edit") return isCanonicalPaths(options.canonicalPaths, 1, 1);
+  if (new Set(["read", "grep", "find", "ls"]).has(options.toolName)) return isCanonicalPaths(options.canonicalPaths, 0, 16);
+  return isCanonicalPaths(options.canonicalPaths, 0, 0);
 }
 
-/** Child-side one-hop forwarding. Every missing/invalid/error outcome is a denial. */
+/** Descendant-to-root forwarding. Every missing/invalid/error outcome is a denial. */
 export async function requestForwardedApproval(options: ForwardApprovalOptions): Promise<ApprovalResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
@@ -397,10 +477,21 @@ export async function requestForwardedApproval(options: ForwardApprovalOptions):
   };
   const request: ForwardedRequestFile = options.kind === "write-root"
     ? { ...common, kind: "write-root", canonicalRoots: [...options.canonicalRoots] }
-    : {
+    : options.kind === "exact-target" ? {
       ...common,
       kind: "exact-target",
       grantKey: options.grantKey,
+      authorizationTargets: [...options.authorizationTargets],
+      policyReason: options.policyReason,
+    } : {
+      ...common,
+      kind: "network",
+      grantKey: options.grantKey,
+      protocolClass: options.protocolClass,
+      hosts: [...options.hosts],
+      rawTargets: [...options.rawTargets],
+      commandDigest: options.commandDigest,
+      policyGeneration: options.policyGeneration,
       authorizationTargets: [...options.authorizationTargets],
       policyReason: options.policyReason,
     };
@@ -438,7 +529,7 @@ export async function requestForwardedApproval(options: ForwardApprovalOptions):
   }
 }
 
-/** Compatibility helper for write-root callers; the wire request is still strict v4. */
+/** Compatibility helper for write-root callers; the wire request is still strict v5. */
 export function requestForwardedWriteRootApproval(options: ForwardWriteRootApprovalOptions): Promise<ApprovalResult> {
   return requestForwardedApproval({ ...options, kind: "write-root" });
 }
@@ -456,7 +547,7 @@ export interface ApprovalServerOptions {
   decide(request: ApprovalRequest): Promise<ApprovalResult>;
 }
 
-/** Root-side, session-scoped v4 inbox. It serves direct child requests only. */
+/** Root-side, session-scoped v5 inbox shared by direct and nested descendants. */
 export function createApprovalServer(options: ApprovalServerOptions): ApprovalServer {
   const location = approvalForwardingPaths(options.tempDirectory, options.sessionId);
   const parent = join(options.tempDirectory, "pi-guard-approvals");
@@ -497,7 +588,7 @@ export function createApprovalServer(options: ApprovalServerOptions): ApprovalSe
             canonicalPaths: [...request.canonicalPaths],
             canonicalRoots: [...request.canonicalRoots],
           }
-          : {
+          : request.kind === "exact-target" ? {
             kind: "exact-target",
             requester: "child",
             requesterId: request.requesterId,
@@ -505,6 +596,21 @@ export function createApprovalServer(options: ApprovalServerOptions): ApprovalSe
             summary: request.summary,
             grantKey: request.grantKey,
             canonicalPaths: [...request.canonicalPaths],
+            authorizationTargets: [...request.authorizationTargets],
+            policyReason: request.policyReason,
+          } : {
+            kind: "network",
+            requester: "child",
+            requesterId: request.requesterId,
+            toolName: request.toolName,
+            summary: request.summary,
+            canonicalPaths: [],
+            grantKey: request.grantKey,
+            protocolClass: request.protocolClass,
+            hosts: [...request.hosts],
+            rawTargets: [...request.rawTargets],
+            commandDigest: request.commandDigest,
+            policyGeneration: request.policyGeneration,
             authorizationTargets: [...request.authorizationTargets],
             policyReason: request.policyReason,
           };
