@@ -7,13 +7,16 @@ import type { GuardConfig } from "./config.ts";
 import type { GuardPaths } from "./paths.ts";
 import { SessionSandboxWorker } from "./sandbox-worker-client.ts";
 import {
+  DYNAMIC_PACKAGE_NETWORK_POLICY_DIAGNOSTIC,
   NETWORK_POLICY_DIAGNOSTIC,
+  looksLikeDynamicPackageNetworkCommand,
   looksLikeSandboxNetworkDenial,
   type ApprovedNetworkProfile,
 } from "./network.ts";
 import { startNetworkBroker } from "./network-broker.ts";
 
 export type SandboxNetworkPolicy = Pick<GuardConfig, "networkMode" | "allowDomains" | "denyDomains" | "allowLocalBinding">;
+export type NetworkDenialKind = "signature" | "dynamic-package-manager";
 
 export function sandboxNetworkConfig(policy: SandboxNetworkPolicy): SandboxRuntimeConfig["network"] {
   if (policy.networkMode === "direct") {
@@ -117,7 +120,7 @@ export function createSandboxedBashOperations(
   paths?: GuardPathsSource,
   extraWriteRoots?: readonly string[],
   sessionId = DEFAULT_SANDBOX_SESSION,
-  onNetworkDenial?: (command: string) => void,
+  onNetworkDenial?: (command: string, kind: NetworkDenialKind) => void,
 ): BashOperations {
   const capturedExtraWriteRoots = extraWriteRoots ? [...extraWriteRoots] : undefined;
   return {
@@ -135,9 +138,12 @@ export function createSandboxedBashOperations(
       const worker = sandboxWorkers.get(sessionId);
       if (!worker) throw new Error(`pi-guard sandbox worker is not initialized for session ${sessionId}`);
       const result = await worker.execute({ command, cwd, env, timeout, signal, onData, customConfig });
-      if (result.exitCode !== 0 && sandboxWorkerNetworks.get(sessionId)?.networkMode !== "direct" && looksLikeSandboxNetworkDenial(result.stderrTail)) {
-        onData(Buffer.from(NETWORK_POLICY_DIAGNOSTIC));
-        onNetworkDenial?.(command);
+      const denialKind: NetworkDenialKind | undefined = looksLikeSandboxNetworkDenial(result.stderrTail)
+        ? "signature"
+        : looksLikeDynamicPackageNetworkCommand(command) ? "dynamic-package-manager" : undefined;
+      if (result.exitCode !== 0 && sandboxWorkerNetworks.get(sessionId)?.networkMode !== "direct" && denialKind) {
+        onData(Buffer.from(denialKind === "signature" ? NETWORK_POLICY_DIAGNOSTIC : DYNAMIC_PACKAGE_NETWORK_POLICY_DIAGNOSTIC));
+        onNetworkDenial?.(command, denialKind);
       }
       return { exitCode: result.exitCode };
     },

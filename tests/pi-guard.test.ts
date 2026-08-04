@@ -42,6 +42,7 @@ import {
   sandboxConfig,
   sandboxFilesystemConfig,
   sandboxNetworkConfig,
+  type NetworkDenialKind,
 } from "../src/sandbox.ts";
 import { startGuardSession } from "../src/session.ts";
 import {
@@ -49,7 +50,7 @@ import {
   type SubagentCoverageReport,
 } from "../src/subagent-audit.ts";
 import type { GuardPolicySnapshotV1 } from "../src/policy-snapshot.ts";
-import type { ApprovedNetworkProfile } from "../src/network.ts";
+import { looksLikeDynamicPackageNetworkCommand, type ApprovedNetworkProfile } from "../src/network.ts";
 
 const fixture = async () => mkdtemp(join(tmpdir(), "pi-guard-test-"));
 const config = (overrides: Partial<GuardConfig> = {}): GuardConfig => ({ ...createDefaultConfig(), ...overrides });
@@ -766,6 +767,22 @@ test("network intent requires independent HTTP grants and preserves deny precede
   assert.match((await decideBash("curl http://service.localhost https://api.example.com", "full-auto", off)).reason, /may not combine local-service/);
 });
 
+test("dynamic package-manager network commands are identified without widening arbitrary scripts", () => {
+  for (const command of [
+    "pnpm install",
+    "pnpm add lodash",
+    "npm install -g pnpm",
+    "env CI=1 yarn install --immutable",
+    "/usr/local/bin/bun add react",
+    "npx create-vite@latest app",
+    "corepack prepare pnpm@latest --activate",
+  ]) assert.equal(looksLikeDynamicPackageNetworkCommand(command), true, command);
+  for (const command of ["pnpm test", "npm run build", "echo pnpm install", "pnpm install && echo done"]) {
+    assert.equal(looksLikeDynamicPackageNetworkCommand(command), false, command);
+  }
+  assert.equal(looksLikeDynamicPackageNetworkCommand("pnpm install --offline"), false);
+});
+
 test("raw network grants disclose unrestricted direct and bind the exact command", async () => {
   const workspace = await fixture();
   const runtime = await policy(workspace, { networkMode: "off" });
@@ -823,6 +840,7 @@ interface HarnessOptions {
   publishPolicy?: (generation: number) => Promise<void>;
   writeReadyAttestation?: () => Promise<void>;
   simulateNetworkDenial?: boolean;
+  simulateNetworkDenialKind?: NetworkDenialKind;
   selectApproval?: (title: string, choices: string[]) => Promise<string | undefined>;
 }
 
@@ -962,7 +980,9 @@ async function createExtensionHarness(options: HarnessOptions = {}) {
       return {
         async exec(command) {
           if (paths) call.executionPaths = typeof paths === "function" ? paths() : paths;
-          if (options.simulateNetworkDenial) onNetworkDenial?.(command);
+          if (options.simulateNetworkDenial || options.simulateNetworkDenialKind) {
+            onNetworkDenial?.(command, options.simulateNetworkDenialKind ?? "signature");
+          }
           return { exitCode: 0 };
         },
       } as BashOperations;
@@ -1202,6 +1222,23 @@ test("a sandbox-consistent dynamic network failure offers approval only on an ex
   const unrelated = await harness.toolCall("bash", { command: "pnpm test" }, "dynamic-network-unrelated");
   assert.equal(unrelated, undefined);
   assert.equal(harness.selectPrompts.length, 1, "a failure fingerprint cannot authorize a different command");
+});
+
+test("a dynamic pnpm operation requests exact-command network approval before its first execution", async (t) => {
+  const harness = await createExtensionHarness({
+    config: config({ networkMode: "off", sensitiveDirectories: [] }),
+  });
+  t.after(() => harness.close());
+  const command = "pnpm install --silent";
+  harness.selects.push("@once");
+  assert.equal(await harness.toolCall("bash", { command }, "pnpm-network-first"), undefined);
+  const prompt = harness.selectPrompts.at(-1) ?? "";
+  assert.match(prompt, /package-manager destinations can be loaded from registry config and lockfiles/);
+  assert.match(prompt, /unrestricted raw outbound network/);
+  assert.match(prompt, /exact bash command SHA-256/);
+  await harness.executeRegisteredBash("pnpm-network-first", command);
+  assert.equal(harness.ephemeralOperationCalls.length, 1);
+  assert.equal(harness.ephemeralOperationCalls[0]?.profile.protocolClass, "raw-direct");
 });
 
 test("YOLO confirmation cancellation and non-interactive refusal are no-ops", async (t) => {

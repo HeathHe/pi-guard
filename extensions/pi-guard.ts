@@ -33,6 +33,7 @@ import {
   initializeSandbox,
   resetSandbox,
   updateSandboxNetwork,
+  type NetworkDenialKind,
   type SandboxNetworkPolicy,
 } from "../src/sandbox.ts";
 import {
@@ -98,7 +99,7 @@ interface State {
   pendingBashCalls: Map<string, PolicyBinding & { callDigest: string }>;
   pendingBashWriteRoots: Map<string, PendingWriteExecution>;
   pendingBashNetwork: Map<string, PendingNetworkExecution>;
-  suspectedNetworkDenials: Map<string, Set<string>>;
+  suspectedNetworkDenials: Map<string, Map<string, NetworkDenialKind>>;
   inflightExactApprovals: Map<string, Promise<WriteRootApprovalResult>>;
   forwardedExactTargets: Map<string, Set<string>>;
   forwardedExactWarnings: Set<string>;
@@ -149,7 +150,7 @@ interface GuardDependencies {
   initializeSandbox(paths: GuardPaths, network: SandboxNetworkPolicy, sessionId?: string): Promise<void>;
   updateSandboxNetwork(paths: GuardPaths, network: SandboxNetworkPolicy, sessionId?: string): Promise<void>;
   resetSandbox(sessionId?: string): Promise<void>;
-  createSandboxedBashOperations(paths?: GuardPaths | (() => GuardPaths), extraWriteRoots?: readonly string[], sessionId?: string, onNetworkDenial?: (command: string) => void): BashOperations;
+  createSandboxedBashOperations(paths?: GuardPaths | (() => GuardPaths), extraWriteRoots?: readonly string[], sessionId?: string, onNetworkDenial?: (command: string, kind: NetworkDenialKind) => void): BashOperations;
   createEphemeralNetworkBashOperations(paths: GuardPaths | (() => GuardPaths), baselineNetwork: SandboxNetworkPolicy, profile: ApprovedNetworkProfile, extraWriteRoots?: readonly string[]): BashOperations;
   createDeniedBashOperations(reason: string): BashOperations;
   auditSubagents(workspace: string): Promise<SubagentCoverageReport>;
@@ -471,19 +472,25 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
       };
     }
 
-    function rememberSuspectedNetworkDenial(owner: State, toolName: string, command: string): void {
+    function rememberSuspectedNetworkDenial(
+      owner: State,
+      toolName: string,
+      command: string,
+      kind: NetworkDenialKind = "signature",
+    ): void {
       let commands = owner.suspectedNetworkDenials.get(toolName);
       if (!commands) {
-        commands = new Set();
+        commands = new Map();
         owner.suspectedNetworkDenials.set(toolName, commands);
       }
-      commands.add(commandDigest(command));
+      commands.set(commandDigest(command), kind);
     }
 
     function addRetryNetworkApproval(decision: PolicyDecision, command: string, toolName: string): PolicyDecision {
       if (decision.action === "deny" || decision.network || state.config.networkMode === "direct") return decision;
       const digest = commandDigest(command);
-      if (!state.suspectedNetworkDenials.get(toolName)?.has(digest)) return decision;
+      const denialKind = state.suspectedNetworkDenials.get(toolName)?.get(digest);
+      if (!denialKind) return decision;
       if (/[;&|\n]/.test(command) || /\b(?:nohup|setsid|daemon)\b/.test(command)) {
         return { action: "deny", reason: "dynamic raw-network retry refuses compound, background, or daemon-style commands; use one foreground command" };
       }
@@ -494,12 +501,16 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
         hosts: [],
         rawTargets: ["dynamic or configuration-derived destination (not statically known)"],
         commandDigest: digest,
-        summary: "retry an exact command whose prior DNS/socket failure was consistent with sandbox network denial",
+        summary: denialKind === "dynamic-package-manager"
+          ? "retry an exact package-manager command that failed while sandbox networking was restricted"
+          : "retry an exact command whose prior DNS/socket failure was consistent with sandbox network denial",
         authorizationTargets: [
           "detected target: dynamic or configuration-derived destination",
           "enforced capability: unrestricted raw outbound network for this exact command",
         ],
-        policyReason: `previous execution under networkMode=${state.config.networkMode} produced a sandbox-consistent DNS/socket denial; the command was not automatically replayed`,
+        policyReason: denialKind === "dynamic-package-manager"
+          ? `a recognized dynamic package-manager operation failed under networkMode=${state.config.networkMode}; the cause may also be package metadata, authentication, or registry configuration; the command was not automatically replayed`
+          : `previous execution under networkMode=${state.config.networkMode} produced a sandbox-consistent DNS/socket denial; the command was not automatically replayed`,
       };
       return { ...decision, network };
     }
@@ -1344,14 +1355,14 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
               state.paths,
               extraWriteRoots,
               state.session?.sessionId,
-              (command) => rememberSuspectedNetworkDenial(owner, "bash", command),
+              (command, kind) => rememberSuspectedNetworkDenial(owner, "bash", command, kind),
             );
           } else {
             operations = dependencies.createSandboxedBashOperations(
               undefined,
               undefined,
               state.session?.sessionId,
-              (command) => rememberSuspectedNetworkDenial(owner, "bash", command),
+              (command, kind) => rememberSuspectedNetworkDenial(owner, "bash", command, kind),
             );
           }
           return createBashTool(state.workspace, { operations }).execute(id, params, signal, onUpdate);
@@ -1632,7 +1643,7 @@ export function createPiGuardExtension(overrides: Partial<GuardDependencies> = {
                 extraWriteRoots.length ? currentPaths : undefined,
                 extraWriteRoots,
                 owner.session?.sessionId,
-                (command) => rememberSuspectedNetworkDenial(owner, "user_bash", command),
+                (command, kind) => rememberSuspectedNetworkDenial(owner, "user_bash", command, kind),
               );
             return {
               operations: withSessionLiveness(

@@ -10,6 +10,7 @@ import {
   domainPatternMatches,
   isLocalServiceHost,
   isPrivateOrSpecialAddress,
+  looksLikeDynamicPackageNetworkCommand,
   type ApprovedNetworkProfile,
   type NetworkProtocolClass,
 } from "./network.ts";
@@ -136,9 +137,27 @@ type NetworkEvaluation = { approval?: NetworkApproval; denial?: string };
 
 function networkEvaluation(analysis: BashAnalysis, toolName: string, policy: RuntimePolicy): NetworkEvaluation {
   if (policy.networkMode === "direct") return {};
+  const digest = commandDigest(analysis.source);
+  if (looksLikeDynamicPackageNetworkCommand(analysis.source)) {
+    return {
+      approval: {
+        toolName,
+        grantKey: `raw-direct:${digest}`,
+        protocolClass: "raw-direct",
+        hosts: [],
+        rawTargets: ["dynamic package registry/config/lockfile destination"],
+        commandDigest: digest,
+        summary: "recognized package-manager operation with dynamic registry or lockfile destinations",
+        authorizationTargets: [
+          "detected target (reference only): dynamic package registry/config/lockfile destination",
+          "enforced capability: unrestricted raw outbound network for this exact command",
+        ],
+        policyReason: `current networkMode=${policy.networkMode}; package-manager destinations can be loaded from registry config and lockfiles, so execution requires an exact-command temporary network capability`,
+      },
+    };
+  }
   const intent = detectNetworkIntent(analysis);
   if (intent.kind === "none" || intent.kind === "unknown-network") return {};
-  const digest = commandDigest(analysis.source);
   if (intent.kind === "http") {
     const localHosts = intent.hosts.filter(isLocalServiceHost);
     const forbiddenAddresses = intent.hosts.filter((host) => isPrivateOrSpecialAddress(host) && !isLocalServiceHost(host));

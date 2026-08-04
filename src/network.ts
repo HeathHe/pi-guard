@@ -215,6 +215,17 @@ export function commandDigest(source: string): string {
 
 export const NETWORK_POLICY_DIAGNOSTIC = "\n[pi-guard network policy diagnostic]\nThis command ran with outbound networking restricted. The observed DNS/socket failure is consistent with sandbox policy denial and does not establish that the VPN, DNS resolver, database, or remote service is broken. pi-guard did not automatically replay the command; an explicit retry of this exact command will request network approval.\n";
 
+export const DYNAMIC_PACKAGE_NETWORK_POLICY_DIAGNOSTIC = "\n[pi-guard dynamic package-network diagnostic]\nThis recognized package-manager network operation failed while outbound networking was restricted. The failure may be sandbox policy, package metadata, authentication, registry configuration, or another package-manager error. pi-guard did not automatically replay the command; an explicit retry of this exact command will request a clearly disclosed temporary network approval.\n";
+
+/** Package-manager operations whose destinations may come from config/lockfiles. */
+export function looksLikeDynamicPackageNetworkCommand(source: string): boolean {
+  const command = source.trim();
+  if (/[;&|\n]/.test(command) || /(?:^|\s)--offline(?:=true)?(?:\s|$)/i.test(command)) return false;
+  return /^(?:(?:command|exec)\s+|env(?:\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+)*\s+)*(?:\S*\/)?(?:pnpm|npm|yarn|bun)\s+(?:install|i|add|update|up|upgrade|view|info|outdated|audit|publish|pack|fetch|dlx|create)\b/i.test(command)
+    || /^(?:(?:command|exec)\s+|env(?:\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+)*\s+)*(?:\S*\/)?(?:npx|pnpx)\b/i.test(command)
+    || /^(?:(?:command|exec)\s+|env(?:\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+)*\s+)*(?:\S*\/)?(?:corepack)\s+(?:prepare|install|use|up)\b/i.test(command);
+}
+
 export function looksLikeSandboxNetworkDenial(stderr: string): boolean {
   return /(?:operation not permitted|\bEPERM\b|\bENOTFOUND\b|could not resolve host|temporary failure in name resolution|network is unreachable|HTTP\s*000)/i.test(stderr);
 }
